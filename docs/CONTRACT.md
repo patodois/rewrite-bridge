@@ -59,8 +59,10 @@ Messages a side does not use may simply be ignored by the receiver.
     protocol error) and closed: a failed handshake, as before. The other candidates are not affected.
   - When a new connection arrives while the host holds 4 candidates, the host closes the oldest
     candidate, with a `bye` of its own reason and as section 6.1 says, to make room for the new one.
+    A candidate that has sent part of a line is still a candidate and can be displaced like a silent
+    one: if part of a line kept a place, one byte on each of four connections would hold all four.
   - A candidate that nothing displaces has the host's own `timeout_ms` for its first line, as section
-    6 says.
+    6 says, measured as section 7 says for a side that was not running.
   - Whether the application hears of a candidate closed with `busy` or to make room is the
     implementation's choice.
   - A host reads a connection's lines in the same poll in which it accepts it, at once and before it
@@ -69,7 +71,9 @@ Messages a side does not use may simply be ignored by the receiver.
     is never the candidate that silent connections displace: by the time a later connection could
     displace it, its `hello` has been read.
 - **Bounds per poll (revision 8).** What connections that have shown no token can cost a host is
-  bounded. A host MUST have both of these bounds; the values given are the reference values:
+  bounded. A host MUST have both of these bounds. The values given are the reference values: an
+  implementation may choose others, but a larger value needs a reason, and the shared tests assume the
+  reference values wherever they test a bound at all.
   - it accepts at most **8** connections per poll; the others wait in the system's backlog for the
     next poll;
   - it holds at most **16** sockets that are closing (the drain of section 6.1, steps 3 and 4). When
@@ -95,6 +99,14 @@ Messages a side does not use may simply be ignored by the receiver.
     datagram, not the end of the session; the watchdog (section 7) decides whether the peer is gone.
   - While no session is live, a side reads and discards at most **64** datagrams per poll; the rest
     stay in the socket's buffer, where the system drops what does not fit.
+  - While a session is live, a side also bounds the datagrams it reads per poll. An implementation
+    MUST have this bound; the reference value is **1024**, under the same rule as the bounds per poll
+    above (another value needs a reason if it is larger, and the tests assume the reference one). The
+    rest stay in the socket's buffer for the next poll. This is the backstop for a platform where the
+    socket cannot be connected, so datagrams from other senders still reach it: they can cost a poll
+    no more than the bound. A side that polls much less often than its peer sends sizes the bound
+    accordingly, above what the peer sends between two of its polls, or its own buffer fills and the
+    system drops the peer's datagrams.
 - **Datagram size.** A datagram is at most **8192 bytes** (`MAX_DATAGRAM`). macOS refuses UDP
   datagrams above 9216 bytes by default, and 8192 leaves room. Larger data is chunked (see
   `Collision`) or goes through the pixel file (see `Frame`).
@@ -151,8 +163,12 @@ native space at the boundary, on send and on receive; the wire is always in this
   extrapolate with them.
 - **Pose times never go back (revision 8).** A receiver orders each entity's poses by `time_us`
   (section 7), so a sender never sends, for one entity, a `Pose.time_us` lower than the last one it
-  sent for that entity. When its wall clock steps back, it keeps the order, for example by sending the
-  last value plus one microsecond, until the clock has caught up. Two things start an entity's order
+  sent for that entity. The application supplies the time, so the implementation keeps the order:
+  when it is asked to send a pose whose `time_us` is lower than the last one it sent for that entity,
+  it sends the pose with the last value plus one microsecond instead (the reference behaviour; the
+  last value itself if that is the largest 64-bit value). It does so silently: it does not refuse the
+  pose, and an implementation that keeps counters counts it. A wall clock that steps back is thus
+  carried until it has caught up. Two things start an entity's order
   again, for the sender as for the receiver: a `spawn` of the entity while it is live (section 8), after
   which the next pose may carry any time, and a pose with the `TELEPORT` flag (section 9.4), which may
   carry any time itself. A sender that has sent a bad time (one far ahead, say) recovers with either.
@@ -196,7 +212,8 @@ native space at the boundary, on send and on receive; the wire is always in this
    entities, focus and pixel files from the old one are forgotten.
 
 `hello` has to be the first line in each direction. A side that has not received the peer's
-`hello` within its own `timeout_ms` of the TCP connection closes it. A host may hold several
+`hello` within its own `timeout_ms` of the TCP connection closes it; a side that was not running
+meanwhile measures that time as section 7 says (revision 8). A host may hold several
 connections at that stage, its candidates, and may close one earlier to make room (section 2,
 revision 8).
 
@@ -241,10 +258,10 @@ above, without sending a `bye` of its own.
 
 A game loop must not block for step 3: keep the closing socket in a list and drain it,
 non-blocking, on each tick until it is done. That list is bounded (section 2, revision 8): a host
-holds at most 16 closing sockets, and when one more has to be closed it closes the oldest at once,
-skipping what is left of its step 3. The peer of that socket may then see a reset instead of the
-`bye` (the reason above); the bound is what keeps a process that opens connections and never reads
-from costing the host a socket each for 200 ms.
+holds at most 16 closing sockets (the reference value), and when one more has to be closed it closes
+the oldest at once, skipping what is left of its step 3. The peer of that socket may then see a
+reset instead of the `bye` (the reason above); the bound is what keeps a process that opens
+connections and never reads from costing the host a socket each for 200 ms.
 
 *Implementation note, revision 8.* Under wasmtime closing a socket waits until the runtime has delivered the
 bytes it still holds for it to the kernel, which does not happen while the peer neither reads nor closes (5 s on
@@ -405,12 +422,15 @@ address (section 2, revision 8) has the system drop everything else before it is
 - Each side keeps `last_heard`: the monotonic time of the last valid datagram or control line from
   the peer. When `now - last_heard > timeout`, the peer is **lost**. The timeout is
   `max(own timeout_ms, 4 * peer heartbeat_ms)`; the default is 2000 ms.
-- **When this side was not running (revision 8).** A side that finds, at a poll, that more than that
+- **When this side was not running (revision 8).** A side that finds, at a poll, that more than a
   timeout has passed since its previous poll (it was suspended, stopped in a debugger, or the machine
-  slept, and some monotonic clocks count sleep) cannot judge the peer's silence: it was not there to
-  hear it. It measures the silence from this poll, as if `last_heard` were now, and the peer is lost
-  only if it then stays silent for a whole timeout. The peer, which heard no heartbeat meanwhile, may
-  have found this side lost already; its `bye` or end of stream then ends the session here too.
+  slept, and some monotonic clocks count sleep) cannot judge the other side's silence by that timeout:
+  it was not there to hear it. It measures the silence from this poll, as if it had last heard from
+  the other side now, and acts only if the other side then stays silent for the whole timeout. This
+  holds for every timeout by which a side judges the other: the watchdog above, a host's wait for a
+  candidate's first line (section 2), and a guest's wait for the host's `hello` (section 6). The peer,
+  which heard no heartbeat meanwhile, may have found this side lost already; its `bye` or end of
+  stream then ends the session here too.
   This rule does not make a side that polls rarely "never lost". Heartbeats come from the poll loop
   (above), so an application that polls less often than its timeout is **not conforming**: its peer
   hears no heartbeat for that long and loses it, whatever this side's own watchdog does.
@@ -649,7 +669,19 @@ the line: "heartbeat_ms outside 10 to 10000", not "heartbeat_ms 7"; "not valid J
 character 'Z' at column 182". The same holds for a guest refusing a host's `hello`. This generalises
 section 6.2's rule for the token: a line can carry a secret, or text meant for a log or a terminal, in
 any field and in any malformed form, and a fixed text can carry neither. (The reason of a `bye` the
-peer sent is the peer's own text, not a quote of a refused line; a receiver may show it, as above.)
+peer sent is the peer's own text, not a quote of a refused line; a receiver may show it, as above,
+cleaned as the next paragraph says.)
+
+**Text from the peer is cleaned (revision 8).** Text that comes from the peer and is meant for people,
+which a side hands to the application, has every byte below 0x20 and the byte 0x7F replaced by a space
+before the application sees it: the `reason` of the peer's `bye`, the `game` of its `hello`, the `name`
+of a `spawn` and the `reason` of an `input`, in an event, an error or anything else the application
+reads. A peer cannot then write a forged log line or a terminal escape into the application's log
+through them. The replacement keeps the text valid UTF-8, since those bytes are never part of a longer
+character. Identifiers are handed on as sent (`provider`, `asset`, `path`, `token`), since changing a
+byte would change what they name, and so is everything a decoder of control lines delivers on its own:
+the vectors decode `"line1\nline2"` as sent, and the cleaning happens where the session hands the text
+to the application.
 
 ## 9. Datagrams (UDP, binary)
 
@@ -1019,7 +1051,11 @@ does every byte of the file. A receiver MUST:
    to another machine, offering the user's credentials, or open a pipe or a device, before anything is
    known about the file; on a host without a token any local process can name one. The receiver
    SHOULD also refuse a drive that is not local (`GetDriveType` other than `DRIVE_FIXED` or
-   `DRIVE_RAMDISK`: a mapped network drive, removable media). On Unix any absolute path passes item 1,
+   `DRIVE_RAMDISK`: a mapped network drive, removable media). One case remains: a drive-letter path
+   that runs through a directory link to a share (a symbolic link to `\\server\share`, which Windows
+   follows by default) still reaches the network. A receiver MAY check the final path of the opened
+   handle (`GetFinalPathNameByHandle`) and refuse a file that is not on a local drive; by then the
+   system has already been to the network. On Unix any absolute path passes item 1,
    including one on a network or automounted file system, where checking and opening it can block the
    receiver; a receiver MAY refuse a path whose file system is not local where the system says so
    (`statfs`). A sender creates its pixel file on a local drive, and on Unix should on a local file
@@ -1426,47 +1462,64 @@ keeps the old meaning.
     session is live. Before that a host holds up to 4 candidates, connections that have not yet
     delivered a complete first line; the first whose first line is an acceptable `hello` becomes the
     session and the others are answered `busy`; a refused candidate does not affect the others; a new
-    connection that finds 4 candidates held displaces the oldest. A host reads a connection as soon as
+    connection that finds 4 candidates held displaces the oldest, even one that has sent part of a
+    line. A host reads a connection as soon as
     it accepts it and reads the candidates it holds before it accepts more. Before, the first
     connection took the only place for the host's whole `timeout_ms` without sending a byte, and every
     other one, the guest with the right token included, was answered `busy` meanwhile, again and again
     if the silent process kept reconnecting.
   - **Bounds per poll (sections 2, 6.1).** A host accepts at most 8 connections per poll and holds at
-    most 16 closing sockets; beyond that it closes the oldest without its drain. The note on
-    wasmtime says how its sockets set aside fit these bounds.
+    most 16 closing sockets; beyond that it closes the oldest without its drain. During a session a
+    side reads at most 1024 datagrams per poll. Implementations MUST have these bounds; the values
+    are reference values, a larger one needs a reason, and tests assume the reference ones. The note
+    on wasmtime says how its sockets set aside fit these bounds.
   - **Datagrams from other local senders (sections 2, 6, 6.2).** While a session is live a side SHOULD
     connect its UDP socket to the peer, so the system drops other senders' datagrams before they cost
     a read; where disconnecting would release an automatically assigned port it opens a new socket per
     session. The announced UDP port is the port for that session. An unreachable-port error on a send
     or receive is a lost datagram. With no session live a side reads at most 64 datagrams per poll.
   - **Pose order (sections 5, 7, 8 `spawn`, 9.4).** A sender never sends an entity a `time_us` lower
-    than the last one it sent it, and keeps the order when its clock steps back. A `spawn` of a live
+    than the last one it sent it: the implementation silently sends the last value plus one
+    microsecond instead, which carries a clock that steps back. A `spawn` of a live
     entity forgets the time of its last pose, and a pose with `TELEPORT` is used whatever its time;
     both start the entity's order again, for sender and receiver. A plain older pose is still dropped.
   - **Windows paths (section 9.6, item 5).** A receiver opens only drive-letter paths (optionally in
-    their `\\?\X:\` form) and SHOULD refuse a drive that is not local; the sender creates its file on a
-    local drive or has no pixel channel. On Unix a receiver MAY refuse a file system that is not local.
+    their `\\?\X:\` form) and SHOULD refuse a drive that is not local; it MAY check the final path of
+    the opened handle, the one way to catch a directory link to a share. The sender creates its file
+    on a local drive or has no pixel channel. On Unix a receiver MAY refuse a file system that is not
+    local.
   - **Numbers (section 8, "Syntax of a line" 9).** A number literal anywhere in a line whose correctly
     rounded double is not finite is a protocol error; one that rounds to the largest finite double is
     accepted.
-  - **A side that was not running (section 7).** A side that finds more than its timeout between two
-    of its own polls measures the peer's silence from this poll. Polling less often than the timeout
-    is not conforming.
+  - **A side that was not running (sections 6, 7).** A side that finds more than a timeout between two
+    of its own polls measures the other side's silence from this poll, for every timeout by which it
+    judges the other: the watchdog, a candidate's first line, a guest's wait for the host's `hello`.
+    Polling less often than the timeout is not conforming.
   - **Who owns the files (sections 6.2, 9.6).** The endpoint file's reader SHOULD also refuse, on Unix,
     a file that its effective user does not own. A sender MUST create its pixel file, on Unix, with mode
     0600 from the start; a receiver does not check it.
-  - **Error texts (sections 6.2, 8 `bye`).** The reason of a `bye` sent for a malformed or refused
-    line, and the text the application gets for it, are fixed texts that quote nothing from the line.
+  - **Error texts and peer text (sections 6.2, 8 `bye`).** The reason of a `bye` sent for a malformed
+    or refused line, and the text the application gets for it, are fixed texts that quote nothing from
+    the line. Text from the peer meant for people (the reason of its `bye`, the `game` of its `hello`,
+    a `spawn` name, an `input` reason) reaches the application with every byte below 0x20 and 0x7F
+    replaced by a space.
+
+  **What a revision 7 peer may see.** Three things, all rare:
+  - a guest whose `hello` arrives a poll or more after it connected, while four other connections
+    arrive, is closed with a `bye` that is not `busy` and connects again, as after `busy` (section 2);
+  - a sender whose temporary directory is on a network drive loses its pixel channel to a revision 8
+    receiver on Windows; the session itself goes on (section 9.6, item 5);
+  - a revision 7 sender's teleport that UDP delivers late, with an older time than poses already
+    used, is now applied by a revision 8 receiver for one pose instead of dropped (section 9.4).
 
   Why the protocol version stays 1: no byte on the wire or in a file changes, and every new rule is about
   what one side does locally, so a revision 7 peer and a revision 8 peer still open and keep a session.
   In detail:
   - A revision 7 guest sends its `hello` as soon as it is connected and is never displaced by the
-    candidate rule; it sees `busy` only where it saw it before (a session is live). One whose `hello`
-    arrives a poll or more after it connected, while 4 other connections arrive, is closed and tries
-    again, as after `busy`.
-  - The bounds, the connected UDP socket, the 64 datagrams, the watchdog rule, the file mode and the
-    owner check change what a host or guest does with its own sockets and files; a correct peer sends
+    candidate rule; it sees `busy` only where it saw it before (a session is live).
+  - The bounds, the connected UDP socket, the datagram budgets, the timeout rule, the file mode, the
+    owner check and the cleaning of peer text change what a side does with its own sockets, files and
+    events; a correct peer sends
     nothing that they refuse. Revision 7 already let a peer use only the UDP port announced in the
     current `hello`, so a port that changes between sessions is new to no correct peer.
   - A revision 8 sender's pose times never go back, which a revision 7 receiver wants anyway. Its
@@ -1478,8 +1531,7 @@ keeps the old meaning.
     which some revision 7 receivers refused, and refuses only literals that are not finite as doubles,
     which, as far as the reviews found, none of the four accepted. No known sender writes either.
   - Windows paths refuse only what a correct sender does not write: a file on a network drive, a
-    device or a share. A revision 7 sender whose temporary directory is a network drive loses its
-    pixel channel to a revision 8 Windows receiver; the session itself goes on.
+    device or a share.
   - The text of a reason has not been part of the protocol since revision 5.
 
   No existing vector changes meaning; `sess.host.udp.pose_older_time_dropped`, `sess.host.handshake.busy`
