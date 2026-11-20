@@ -270,7 +270,7 @@ blocking its loop, nor close the oldest socket "at once" when the bound of 16 is
 `rewrite-bridge` sets such a socket aside and closes it when the runtime lets go, so for a peer that holds its
 socket open and stops reading, step 4 comes late. Sockets set aside are a second bound, of 4 in that
 implementation: while four are set aside it takes no new connection, and connections wait unanswered in the
-system's backlog, unanswered until a place is free, as the connections beyond 8 in one poll do (section 2): a
+system's backlog until a place is free, as the connections beyond 8 in one poll do (section 2): a
 connection the host has not accepted costs it nothing. Where a socket can be closed without waiting, as everywhere
 but under wasmtime, the bound of 16 closing sockets applies as section 2 says and there is no second bound.
 
