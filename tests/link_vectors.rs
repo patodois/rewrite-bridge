@@ -53,6 +53,36 @@ fn skip_large() -> bool {
     std::env::var_os("RBL_VECTORS_SKIP_LARGE").is_some_and(|v| v == "1")
 }
 
+/// The platform names this runner answers to in a case's `only_on` and `skip_on`.
+fn platform_names() -> &'static [&'static str] {
+    if cfg!(windows) {
+        &["windows"]
+    } else if cfg!(target_os = "linux") {
+        &["unix", "linux"]
+    } else if cfg!(target_os = "macos") {
+        &["unix", "macos"]
+    } else {
+        &["unix"]
+    }
+}
+
+/// Why `case` does not run on this platform, if it does not: its `only_on` names none of this platform's names,
+/// or its `skip_on` names one.
+fn not_here(case: &Value) -> Option<String> {
+    let names = platform_names();
+    let lists = |key: &str| {
+        case[key]
+            .as_array()
+            .map(|a| a.iter().any(|p| names.iter().any(|n| p == n)))
+    };
+    let id = case["id"].as_str().unwrap_or("?");
+    match (lists("only_on"), lists("skip_on")) {
+        (Some(false), _) => Some(format!("{id} (only on {})", case["only_on"])),
+        (_, Some(true)) => Some(format!("{id} (not on {})", names[0])),
+        _ => None,
+    }
+}
+
 #[derive(Default)]
 struct Report {
     passed: usize,
@@ -336,6 +366,10 @@ fn check_control(c: &Value) -> Result<(), String> {
 fn control_vectors() {
     let mut r = Report::default();
     for c in load("control.json") {
+        if let Some(why) = not_here(&c) {
+            r.skipped.push(why);
+            continue;
+        }
         let res = check_control(&c);
         r.record(&c, res);
     }
@@ -497,6 +531,10 @@ fn check_datagram(c: &Value) -> Result<(), String> {
 fn datagram_vectors() {
     let mut r = Report::default();
     for c in load("datagrams.json") {
+        if let Some(why) = not_here(&c) {
+            r.skipped.push(why);
+            continue;
+        }
         let res = check_datagram(&c);
         r.record(&c, res);
     }
@@ -678,9 +716,42 @@ fn check_pixel_reader(c: &Value) -> Result<(), String> {
             #[cfg(not(unix))]
             return Ok(());
         }
+        // Revision 8, Windows (section 9.6, item 5): the exact text of `path`, which names no file of the runner's.
+        Some("literal") => PathBuf::from(c["path"].as_str().expect("path")),
+        // A valid copy of `file`, named by its absolute drive-letter path in the verbatim form `\\?\X:\...`.
+        Some("verbatim_drive") => {
+            copy_fixture(c, &path);
+            let abs = std::path::absolute(&path).unwrap();
+            let text = abs.to_str().expect("a Unicode temporary path");
+            if text.starts_with(r"\\?\") {
+                abs
+            } else {
+                PathBuf::from(format!(r"\\?\{text}"))
+            }
+        }
+        // A valid copy of `file`, named by its absolute path with every `\` written as `/`.
+        Some("forward_slashes") => {
+            copy_fixture(c, &path);
+            let abs = std::path::absolute(&path).unwrap();
+            PathBuf::from(
+                abs.to_str()
+                    .expect("a Unicode temporary path")
+                    .replace('\\', "/"),
+            )
+        }
         Some(other) => panic!("path_kind {other}"),
     };
+    let began = Instant::now();
     let opened = FrameReader::open(&open_path);
+    let took = began.elapsed();
+    if let Some(max) = c.get("max_ms").and_then(Value::as_u64) {
+        if took > Duration::from_millis(max) {
+            return Err(format!(
+                "opening took {} ms, more than {max} ms",
+                took.as_millis()
+            ));
+        }
+    }
     match c["open"].as_str().unwrap() {
         "refused" => match opened {
             Err(_) => Ok(()),
@@ -765,6 +836,18 @@ fn check_pixel_writer(c: &Value) -> Result<(), String> {
     }
     let mut writer =
         FrameWriter::create_with(&path, &opts).map_err(|e| format!("create failed: {e}"))?;
+    // Revision 8 (section 9.6): the file's permission bits as created, before any write (Unix only).
+    #[cfg(unix)]
+    if let Some(mode) = c.get("file_mode").and_then(Value::as_str) {
+        use std::os::unix::fs::PermissionsExt;
+        let want = u32::from_str_radix(mode, 8).expect("octal file_mode");
+        let got = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        if got != want {
+            return Err(format!(
+                "the file was created with mode {got:o}, expected {mode}"
+            ));
+        }
+    }
     let mut done = 0u64;
     for (i, wr) in w["writes"].as_array().unwrap().iter().enumerate() {
         let rgba = hex_decode(wr["rgba"].as_str().unwrap());
@@ -814,12 +897,8 @@ fn pixel_file_vectors() {
             r.skipped.push(format!("{} (large)", c["id"]));
             continue;
         }
-        if cfg!(windows)
-            && c["skip_on"]
-                .as_array()
-                .is_some_and(|a| a.iter().any(|p| p == "windows"))
-        {
-            r.skipped.push(format!("{} (windows)", c["id"]));
+        if let Some(why) = not_here(&c) {
+            r.skipped.push(why);
             continue;
         }
         let res = check_pixel_reader(&c);
@@ -833,6 +912,10 @@ fn pixel_writer_vectors() {
     let mut r = Report::default();
     for c in load("pixelfiles.json") {
         if c.get("writer").is_some() {
+            if let Some(why) = not_here(&c) {
+                r.skipped.push(why);
+                continue;
+            }
             let res = check_pixel_writer(&c);
             r.record(&c, res);
         }
@@ -860,7 +943,6 @@ struct Session {
     udp: UdpSocket,
     other: Option<UdpSocket>,
     vars: HashMap<String, String>,
-    ut_udp: u16,
     datagrams: HashMap<String, Value>,
 }
 
@@ -872,8 +954,11 @@ fn event_json(e: Event) -> (String, Value) {
             json!({"role": p.role.as_str(), "game": p.game, "protocol": p.protocol, "session": p.session,
                    "heartbeat_ms": p.heartbeat.as_millis() as u64}),
         ),
-        Event::Lost { .. } => ("lost".into(), json!({})),
-        Event::HandshakeFailed { .. } => ("handshake_failed".into(), json!({})),
+        // The reason is not specified, so no vector matches it; `excludes` looks at it (revision 8).
+        Event::Lost { reason } => ("lost".into(), json!({ "reason": reason })),
+        Event::HandshakeFailed { reason } => {
+            ("handshake_failed".into(), json!({ "reason": reason }))
+        }
         Event::Camera { header, camera } => (
             "camera".into(),
             json!({"seq": header.seq, "viewport_width": camera.viewport[0], "viewport_height": camera.viewport[1],
@@ -927,6 +1012,39 @@ fn pattern_ok(actual: &Value, pattern: &Value) -> bool {
     actual == pattern
 }
 
+/// Every string value in `v`, at any depth.
+fn strings_of(v: &Value, out: &mut Vec<String>) {
+    match v {
+        Value::String(s) => out.push(s.clone()),
+        Value::Array(a) => a.iter().for_each(|x| strings_of(x, out)),
+        Value::Object(o) => o.values().for_each(|x| strings_of(x, out)),
+        _ => {}
+    }
+}
+
+/// Revision 8: none of the step's `excludes` strings may occur in `text`.
+fn excludes_ok(step: &Value, what: &str, text: &str) -> Result<(), String> {
+    for x in step
+        .get("excludes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let x = x.as_str().expect("excludes holds strings");
+        if text.contains(x) {
+            return Err(format!("{what} contains {x:?}: {text:?}"));
+        }
+    }
+    Ok(())
+}
+
+/// How long a step may wait: its `max_ms` (revision 8), or the default of three seconds.
+fn step_wait(step: &Value) -> Duration {
+    step.get("max_ms")
+        .and_then(Value::as_u64)
+        .map_or(STEP_WAIT, Duration::from_millis)
+}
+
 fn match_ok(actual: &Value, m: &Value) -> Result<(), String> {
     for (k, want) in m.as_object().unwrap() {
         match actual.get(k) {
@@ -971,6 +1089,8 @@ impl Session {
         } else {
             Link::guest(cfg).unwrap()
         };
+        // The UT's port at creation, which its first session announces; a later `capture` replaces it, since a
+        // side's UDP port may differ from one session to the next (contract section 2, revision 8).
         let ut_udp = ut.udp_addr().unwrap().port();
         let mut vars = HashMap::new();
         vars.insert(
@@ -986,7 +1106,6 @@ impl Session {
             udp,
             other: None,
             vars,
-            ut_udp,
             datagrams: all.clone(),
         }
     }
@@ -1018,6 +1137,13 @@ impl Session {
             out = out.replace(&format!("${{{k}}}"), v);
         }
         out
+    }
+
+    /// The UT's UDP port: the one its latest captured `hello` announced, or its port at creation.
+    fn ut_udp(&self) -> u16 {
+        self.vars["ut_udp_port"]
+            .parse()
+            .expect("ut_udp_port is a port")
     }
 
     fn session_var(&self) -> u32 {
@@ -1137,6 +1263,27 @@ impl Session {
                     },
                 );
             }
+            // Revision 8: `count` connections named `prefix` + 0, 1, ..., opened one after the other without
+            // polling the UT; nothing is sent on them and nothing is read until a step names one.
+            "connect_many" => {
+                let port = self.ut.control_addr().expect("host").port();
+                let prefix = step["prefix"].as_str().expect("prefix");
+                for i in 0..step["count"].as_u64().expect("count") {
+                    let s = TcpStream::connect(("127.0.0.1", port)).map_err(|e| e.to_string())?;
+                    s.set_nodelay(true).unwrap();
+                    s.set_nonblocking(true).unwrap();
+                    self.conns.insert(
+                        format!("{prefix}{i}"),
+                        Raw {
+                            stream: s,
+                            buf: vec![],
+                            eof: false,
+                        },
+                    );
+                }
+            }
+            // Revision 8: the UT is not polled for `ms` milliseconds, as if its process had been stopped.
+            "pause" => sleep(Duration::from_millis(step["ms"].as_u64().unwrap())),
             "accept" => {
                 let got = self.wait(STEP_WAIT, |me| {
                     match me.listener.as_ref().unwrap().accept() {
@@ -1183,13 +1330,14 @@ impl Session {
             }
             "expect_line" => {
                 let line = self
-                    .wait(STEP_WAIT, |me| {
+                    .wait(step_wait(step), |me| {
                         let raw = me.conn(step);
                         Self::fill(raw);
                         Self::take_line(raw)
                     })
                     .ok_or("no line from the implementation")?;
                 let text = String::from_utf8_lossy(&line).into_owned();
+                excludes_ok(step, "the line", &text)?;
                 let v: Value = serde_json::from_str(text.trim_end())
                     .map_err(|e| format!("not JSON: {text:?}: {e}"))?;
                 match_ok(&v, &step["match"]).map_err(|e| format!("line {text:?}: {e}"))?;
@@ -1211,12 +1359,6 @@ impl Session {
                             .as_u64()
                             .map(|n| n.to_string())
                             .ok_or("captured value is not an integer")?;
-                        if var == "ut_udp_port" && s != self.ut_udp.to_string() {
-                            return Err(format!(
-                                "hello announces udp_port {s}, the socket is {}",
-                                self.ut_udp
-                            ));
-                        }
                         self.vars.insert(var.clone(), s);
                     }
                 }
@@ -1290,7 +1432,7 @@ impl Session {
             }
             "send_datagram" => {
                 let b = hex_decode(&self.subst_hex(step["hex"].as_str().unwrap()));
-                let dest = SocketAddr::new(LO.ip(), self.ut_udp);
+                let dest = SocketAddr::new(LO.ip(), self.ut_udp());
                 if step["from"] == "other" {
                     let o = self
                         .other
@@ -1326,7 +1468,7 @@ impl Session {
                 let ty = step["event"].as_str().unwrap().to_owned();
                 let count = step.get("count").and_then(Value::as_u64).unwrap_or(1) as usize;
                 let ok = self
-                    .wait(STEP_WAIT, |me| {
+                    .wait(step_wait(step), |me| {
                         (me.events.iter().filter(|(t, _)| *t == ty).count() >= count).then_some(())
                     })
                     .is_some();
@@ -1341,6 +1483,11 @@ impl Session {
                         let (_, v) = self.events.remove(i);
                         if let Some(m) = step.get("match") {
                             match_ok(&v, m).map_err(|e| format!("{ty} event {taken}: {e}"))?;
+                        }
+                        let mut texts = Vec::new();
+                        strings_of(&v, &mut texts);
+                        for t in texts {
+                            excludes_ok(step, &format!("{ty} event {taken}"), &t)?;
                         }
                         taken += 1;
                     } else {
@@ -1382,7 +1529,7 @@ impl Session {
             _ => None,
         };
         let mut seqs = Vec::new();
-        let ut_udp = self.ut_udp;
+        let ut_udp = self.ut_udp();
         let r: Option<Result<(), String>> = self.wait(timeout, |me| {
             let mut buf = [0u8; 16384];
             loop {
@@ -1489,6 +1636,10 @@ fn session_vectors() {
         .collect();
     let mut r = Report::default();
     for c in load("sessions.json") {
+        if let Some(why) = not_here(&c) {
+            r.skipped.push(why);
+            continue;
+        }
         let mut s = Session::new(&c, &all);
         let res = s.run(c["steps"].as_array().unwrap());
         drop(s);
@@ -1567,13 +1718,8 @@ fn check_endpoint(c: &Value) -> Result<(), String> {
 fn endpoint_vectors() {
     let mut r = Report::default();
     for c in load("endpoints.json") {
-        if cfg!(windows)
-            && c["skip_on"]
-                .as_array()
-                .is_some_and(|a| a.iter().any(|p| p == "windows"))
-        {
-            r.skipped
-                .push(format!("{} (not on Windows)", c["id"].as_str().unwrap()));
+        if let Some(why) = not_here(&c) {
+            r.skipped.push(why);
             continue;
         }
         let res = check_endpoint(&c);
