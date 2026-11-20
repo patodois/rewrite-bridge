@@ -150,14 +150,17 @@ fn handshake_then_every_message() {
         name: None,
     })));
 
-    // An older pose of entity 3 is dropped as stale; a newer one passes.
+    // A pose of entity 3 older than the last one sent goes out with that time plus one microsecond, so the
+    // receiver does not drop it (contract section 5, revision 8); a newer one passes as it is.
     let stale_before = p.host.stats().stale;
     p.guest
         .send_poses(&[pose(3, t - 1000, 9.0), pose(3, t + 1000, 9.0)])
         .unwrap();
-    assert!(p.until(|p| got(p).len() == 251));
-    assert_eq!(got(&p)[250].time_us, t + 1000);
-    assert_eq!(p.host.stats().stale, stale_before + 1);
+    assert!(p.until(|p| got(p).len() == 252));
+    assert_eq!(got(&p)[250].time_us, t + 1);
+    assert_eq!(got(&p)[251].time_us, t + 1000);
+    assert_eq!(p.host.stats().stale, stale_before);
+    assert_eq!(p.guest.stats().pose_time_raised, 1);
     p.clear();
 
     // Collision of 500 triangles: three chunks, reassembled.
@@ -228,6 +231,112 @@ fn handshake_then_every_message() {
     let (hs, gs) = (p.host.stats(), p.guest.stats());
     assert!(hs.datagrams_received > 0 && gs.datagrams_received > 0);
     assert_eq!((hs.malformed, gs.malformed, hs.foreign), (0, 0, 0));
+}
+
+/// The `time_us` of every pose of `entity` the host has been given, in order.
+fn pose_times(p: &Pair, entity: u32) -> Vec<u64> {
+    p.he.iter()
+        .flat_map(|e| match e {
+            Event::Poses { poses, .. } => poses.clone(),
+            _ => vec![],
+        })
+        .filter(|pose| pose.entity == entity)
+        .map(|pose| pose.time_us)
+        .collect()
+}
+
+fn spawn_of(entity: u32) -> Spawn {
+    Spawn {
+        entity,
+        provider: "P".into(),
+        asset: "a".into(),
+        name: None,
+    }
+}
+
+fn spawns(p: &Pair) -> usize {
+    count(&p.he, |e| matches!(e, Event::Spawn(_)).then_some(()))
+}
+
+fn teleport(entity: u32, time_us: u64, x: f32) -> Pose {
+    Pose {
+        flags: POSE_TELEPORT,
+        ..pose(entity, time_us, x)
+    }
+}
+
+/// Pose times are the sender's wall clock (contract section 5), and a wall clock can be set back. Before revision 8
+/// the receiver dropped every pose older than the last one used (section 7), so after a step back of N seconds every
+/// entity stood still for N seconds. Now the sender carries the step: a pose older than the last one sent goes out
+/// with that time plus one microsecond. A teleport, and the first pose after a second `spawn`, may go back, and the
+/// receiver uses them and orders the entity's later poses after them.
+#[test]
+fn poses_go_on_after_the_senders_clock_steps_back() {
+    let mut p = Pair::new();
+    for entity in [1, 2, 3] {
+        p.guest.spawn(&spawn_of(entity)).unwrap();
+    }
+    assert!(p.until(|p| spawns(p) == 3));
+    let t = now_us();
+    let all = |time: u64, x: f32| [pose(1, time, x), pose(2, time, x), pose(3, time, x)];
+    p.guest.send_poses(&all(t, 0.0)).unwrap();
+    assert!(p.until(|p| pose_times(p, 3) == [t]));
+
+    // The clock is set back ten seconds: the sender raises each time to the last one plus one.
+    let back = t - 10_000_000;
+    p.guest.send_poses(&all(back, 1.0)).unwrap();
+    assert!(p.until(|p| (1..=3).all(|e| pose_times(p, e) == [t, t + 1])));
+    assert_eq!(p.guest.stats().pose_time_raised, 3);
+    assert_eq!(p.host.stats().stale, 0);
+
+    // Entity 1 teleports: the pose goes out with its own time and the receiver uses it; its next pose is ordered
+    // after it. Entity 2, in the same datagram without the flag, is still carried.
+    p.guest
+        .send_poses(&[teleport(1, back + 1, 2.0), pose(2, back + 1, 2.0)])
+        .unwrap();
+    assert!(p.until(|p| pose_times(p, 1) == [t, t + 1, back + 1]));
+    assert!(p.until(|p| pose_times(p, 2) == [t, t + 1, t + 2]));
+    p.guest.send_poses(&[pose(1, back + 2, 3.0)]).unwrap();
+    assert!(p.until(|p| pose_times(p, 1) == [t, t + 1, back + 1, back + 2]));
+
+    // Entity 2 is spawned again: its next pose may carry any time, on both sides.
+    p.guest.spawn(&spawn_of(2)).unwrap();
+    assert!(p.until(|p| spawns(p) == 4));
+    p.guest.send_poses(&[pose(2, back + 3, 5.0)]).unwrap();
+    assert!(p.until(|p| pose_times(p, 2) == [t, t + 1, t + 2, back + 3]));
+
+    // Entity 3 did neither and is carried until the clock has caught up.
+    p.guest.send_poses(&[pose(3, back + 4, 6.0)]).unwrap();
+    assert!(p.until(|p| pose_times(p, 3) == [t, t + 1, t + 2]));
+    assert_eq!(p.host.stats().stale, 0);
+}
+
+/// One pose with a time far in the future held its entity until it was despawned: nothing is newer than
+/// `u64::MAX`. The sender keeps sending that time (the largest value stays itself) until a teleport or a second
+/// spawn starts the entity's order again.
+#[test]
+fn a_pose_from_the_far_future_does_not_hold_its_entity_for_good() {
+    let mut p = Pair::new();
+    for entity in [1, 2] {
+        p.guest.spawn(&spawn_of(entity)).unwrap();
+    }
+    assert!(p.until(|p| spawns(p) == 2));
+    let t = now_us();
+    p.guest
+        .send_poses(&[pose(1, u64::MAX, 0.0), pose(2, u64::MAX, 0.0)])
+        .unwrap();
+    assert!(p.until(|p| pose_times(p, 2) == [u64::MAX]));
+    p.guest
+        .send_poses(&[pose(1, t, 1.0), pose(2, t, 1.0)])
+        .unwrap();
+    assert!(p.until(|p| pose_times(p, 2) == [u64::MAX, u64::MAX]));
+
+    p.guest.send_poses(&[teleport(1, t + 1, 2.0)]).unwrap();
+    assert!(p.until(|p| pose_times(p, 1) == [u64::MAX, u64::MAX, t + 1]));
+    p.guest.spawn(&spawn_of(2)).unwrap();
+    assert!(p.until(|p| spawns(p) == 3));
+    p.guest.send_poses(&[pose(2, t + 1, 2.0)]).unwrap();
+    assert!(p.until(|p| pose_times(p, 2) == [u64::MAX, u64::MAX, t + 1]));
 }
 
 #[test]
@@ -410,7 +519,9 @@ fn a_foreign_guest_built_from_the_contract() {
     assert_eq!(poses[0].velocity, [0.5, 0.0, 0.0]);
     let s = host.stats();
     assert!(s.malformed >= 150, "{s:?}");
-    assert_eq!(s.foreign, 1, "{s:?}");
+    // The host's UDP socket is connected to the guest's port while the session is live, so the system drops the
+    // stranger's datagram before the host reads it (contract section 2, revision 8).
+    assert_eq!(s.foreign, 0, "{s:?}");
 
     // A garbled control line ends the session with a bye that says why.
     writer
@@ -436,7 +547,7 @@ fn version_role_and_busy_rejections() {
         ),
         (
             r#"{"type":"hello","role":"host","game":"confused","protocol":1,"min_protocol":1,"udp_port":9,"heartbeat_ms":100,"timeout_ms":1000}"#,
-            "role host",
+            "role is not guest",
         ),
         (
             r#"{"type":"spawn","entity":1,"provider":"p","asset":"a"}"#,

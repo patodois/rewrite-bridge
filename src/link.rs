@@ -99,22 +99,34 @@ pub const UNAUTHORIZED: &str = "unauthorized";
 pub const COLLISION_PER_POLL: usize = 32;
 /// The UDP receive buffer a receiver asks for, in bytes (section 2); the OS may grant less.
 pub const RECV_BUFFER_BYTES: usize = 4 << 20;
-/// Datagrams one [`Link::poll`] reads at most; the rest wait in the socket for the next poll. A flood from a
-/// process that is not the peer is read, and dropped, at this rate, so it bounds how long a poll can be held up.
-/// Past what a poll reads, the socket fills and the system drops the peer's datagrams along with the flood's,
-/// whatever the limit is; the limit only says how much of a tick the flood may take.
+/// Datagrams one [`Link::poll`] reads at most while a session is live; the rest wait in the socket for the next
+/// poll (contract section 2, revision 8: the reference value, which the shared tests assume). The socket is
+/// connected to the peer during a session, so the system drops other senders' datagrams before they are queued;
+/// where it cannot be (on `wasm32-wasip2` this implementation does not connect it), a flood from a process that is
+/// not the peer is read, and dropped, at this rate, so it bounds how long a poll can be held up. Past what a poll
+/// reads, the socket fills and the system drops the peer's datagrams along with the flood's, whatever the limit
+/// is; the limit only says how much of a tick the flood may take. A side that polls much less often than its peer
+/// sends needs more than this between two polls, or its buffer fills: normal traffic is a collision snapshot of 32
+/// datagrams a poll, a heartbeat, a camera and a few pose datagrams.
 ///
-/// Natively 4096. On `wasm32-wasip2` 1024, because reading a datagram there costs more: every one is copied out
-/// of the runtime and allocated. Measured under wasmtime 50.0.1 on macOS, with four native threads keeping the
-/// socket full during the poll and a poll every 50 ms, at 4096: an average poll of 22 ms for datagrams of 24
+/// Measured under wasmtime 50.0.1 on macOS, with four native threads keeping the socket full during the poll and a
+/// poll every 50 ms: at 4096 (the native value before revision 8) an average poll of 22 ms for datagrams of 24
 /// bytes, 27 ms for 8192, and 95 ms for 65507 (worst 161 ms), which overran every tick; at 1024 an average of 6 ms,
-/// 9 ms and 35 ms (worst 10, 17 and 45 ms), all inside the tick. Normal traffic needs far fewer: a collision snapshot is 32 datagrams a poll, and a heartbeat, a camera and a few pose datagrams are all
-/// else.
-#[cfg(not(target_os = "wasi"))]
-const MAX_DATAGRAMS_PER_POLL: usize = 4096;
-/// See the other `MAX_DATAGRAMS_PER_POLL`.
-#[cfg(target_os = "wasi")]
+/// 9 ms and 35 ms (worst 10, 17 and 45 ms), all inside the tick.
 const MAX_DATAGRAMS_PER_POLL: usize = 1024;
+/// Datagrams one [`Link::poll`] reads, and discards, at most while no session is live (contract section 2,
+/// revision 8). None of them can be the peer's, so the rest may stay in the socket's buffer, where the system drops
+/// what does not fit.
+const MAX_DATAGRAMS_WITHOUT_SESSION: usize = 64;
+/// Host: connections accepted at most per [`Link::poll`] (contract section 2, revision 8). The others wait in the
+/// system's backlog for the next poll; a connection the host has not accepted costs it nothing.
+const MAX_ACCEPTS_PER_POLL: usize = 8;
+/// Host: connections held at most while no session is live, each until its first complete line (contract
+/// section 2, revision 8). A new connection that finds this many displaces the oldest.
+const MAX_CANDIDATES: usize = 4;
+/// Sockets held at most while they close (the drain of contract section 6.1, revision 8). When one more has to be
+/// closed, the oldest is closed at once, without the rest of its drain.
+const MAX_CLOSING: usize = 16;
 /// How long one connection attempt of a guest may take. It runs on a helper thread, so a slow
 /// refusal (Windows retries a refused localhost SYN for about two seconds) never blocks a poll.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
@@ -949,7 +961,9 @@ impl Control {
     }
 
     /// Parses one line (with or without its `\r\n`). Unknown types give [`Control::Unknown`];
-    /// a known type with missing or out-of-range fields is an error.
+    /// a known type with missing or out-of-range fields is an error. The error's text is fixed: it may name
+    /// a field, never quote a value, a key, a character or a position of the line (contract section 8,
+    /// `bye`, revision 8).
     pub fn parse(line: &str) -> Result<Self, WireError> {
         let bad = |why: &str| WireError::BadControl(why.to_owned());
         let line = line.trim_end_matches(['\n', '\r']);
@@ -960,8 +974,9 @@ impl Control {
         // never reach the tree below: look at the text. (Everything else the contract's "Syntax of
         // a line" asks for, serde_json checks itself: surrogates, nesting, number syntax.)
         check_line_text(line).map_err(bad)?;
-        let v: Value =
-            serde_json::from_str(line).map_err(|e| WireError::BadControl(e.to_string()))?;
+        // A fixed text: serde_json's own message gives a position in the line, and some quote from it (contract
+        // section 8, `bye`, revision 8).
+        let v: Value = serde_json::from_str(line).map_err(|_| bad("not valid JSON"))?;
         let o = v.as_object().ok_or_else(|| bad("not an object"))?;
         let ty = o
             .get("type")
@@ -970,7 +985,8 @@ impl Control {
         let f = Fields(o);
         Ok(match ty {
             "hello" => Self::Hello(Hello {
-                role: Role::parse(f.str("role")?).ok_or_else(|| bad("role"))?,
+                role: Role::parse(f.str("role")?)
+                    .ok_or_else(|| bad("role is not host or guest"))?,
                 game: f.str("game")?.to_owned(),
                 protocol: f.int("protocol")?,
                 min_protocol: f.int("min_protocol")?,
@@ -990,7 +1006,8 @@ impl Control {
                 entity: f.int("entity")?,
             },
             "input" => Self::Input {
-                focus: Role::parse(f.str("focus")?).ok_or_else(|| bad("focus"))?,
+                focus: Role::parse(f.str("focus")?)
+                    .ok_or_else(|| bad("focus is not host or guest"))?,
                 reason: f.opt_str("reason")?,
             },
             "frame_channel" => Self::FrameChannel(FrameChannel {
@@ -1005,6 +1022,22 @@ impl Control {
             other => Self::Unknown(other.to_owned()),
         })
     }
+}
+
+/// Text from the peer meant for people (a `bye` reason, the `game` of a `hello`, a `spawn` name), as the
+/// application gets it: every byte below 0x20 and the byte 0x7F replaced by a space, so a peer cannot write a forged
+/// log line or a terminal escape through it (contract section 8, revision 8). Those bytes are never part of a
+/// longer UTF-8 character, so the text stays valid. Identifiers (`provider`, `asset`, `path`) are handed on as sent.
+fn for_people(s: &str) -> String {
+    s.chars()
+        .map(|c| if c < ' ' || c == '\u{7f}' { ' ' } else { c })
+        .collect()
+}
+
+/// The reason of the [`Event::Lost`] or [`Event::HandshakeFailed`] that a `bye` from the peer gives: its own text,
+/// cleaned with [`for_people`].
+fn peer_said_bye(reason: &str) -> String {
+    format!("peer said bye: {}", for_people(reason))
 }
 
 /// A string as the wire carries it: U+0000 becomes U+FFFD (section 8, "Syntax of a line", 4), since a
@@ -1225,6 +1258,9 @@ pub struct Stats {
     pub unknown_entity: u64,
     /// Spawns ignored because the peer already had [`MAX_ENTITIES`] live entities.
     pub spawn_ignored: u64,
+    /// Poses this side was asked to send with a `time_us` lower than the last one it sent for the entity, and
+    /// sent with that time plus one microsecond instead (contract section 5, revision 8).
+    pub pose_time_raised: u64,
 }
 
 struct Ctl {
@@ -1432,13 +1468,24 @@ enum Conn {
         rx: Receiver<io::Result<TcpStream>>,
         port: u16,
     },
-    /// Connected, waiting for the peer's `hello`.
+    /// Guest: connected, waiting for the host's `hello`. (A host holds its connections that have not sent a
+    /// first line as [`Candidate`]s instead.)
     Handshake { ctl: Ctl, since: Instant },
     Live {
         ctl: Ctl,
         peer: PeerInfo,
         last_heard: Instant,
     },
+}
+
+/// Host: a connection that has not yet delivered a complete first line, while no session is live (contract
+/// section 2, revision 8). At most [`MAX_CANDIDATES`] are held; the first whose first line is an acceptable
+/// `hello` becomes the session.
+struct Candidate {
+    ctl: Ctl,
+    /// When its wait for a first line began: when it was accepted, or later if this side was not running
+    /// (contract section 7, revision 8).
+    since: Instant,
 }
 
 struct Assembly {
@@ -1466,14 +1513,23 @@ pub struct Link {
     events: Vec<Event>,
     stats: Stats,
     out: Vec<u8>,
-    /// Connections being closed gracefully, see [`Closing`].
+    /// Connections being closed gracefully, see [`Closing`]; at most [`MAX_CLOSING`], oldest first.
     closing: Vec<Closing>,
+    /// Host: the connections held while no session is live, oldest first (contract section 2, revision 8).
+    candidates: VecDeque<Candidate>,
+    /// When the previous [`Link::poll`] began, to tell a pause of this side's own from the peer's silence
+    /// (contract section 7, revision 8).
+    last_poll: Instant,
     /// Collision chunks waiting to be sent, [`COLLISION_PER_POLL`] per poll.
     collision_queue: VecDeque<CollisionChunk>,
     // Receive-side filters, reset per session.
     last_camera: Option<u32>,
-    /// The peer's live spawned entities, each with the `time_us` of its newest pose.
+    /// The peer's live spawned entities, each with the `time_us` of the last pose used for it: 0 before the first,
+    /// and again after a second `spawn` of the entity (contract section 7, revision 8).
     entities: HashMap<u32, u64>,
+    /// The `time_us` of the last pose this side sent for each of its own entities, which the next one may not go
+    /// below (contract section 5, revision 8). Forgotten on `spawn`, `despawn` and at the end of the session.
+    sent_pose_times: HashMap<u32, u64>,
     spawn_ignored_logged: bool,
     last_collision: Option<u32>,
     assembly: Option<Assembly>,
@@ -1501,28 +1557,57 @@ fn millis(d: Duration) -> u32 {
 /// 8208 bytes for one of 8192 and 32 for one of 24, with `recv`, `recv_from` and any buffer size alike, until
 /// the memory is exhausted. The same loop through the WASI interface directly stays flat, so this goes through
 /// it.
+///
+/// During a session the socket is connected to the peer's address (contract section 2, revision 8), so the system
+/// drops every other sender's datagrams before they are queued. It is never disconnected: on macOS dissolving the
+/// association of a UDP socket rebinds it to 0.0.0.0 (measured on macOS 26: `getsockname` gives `0.0.0.0` with the
+/// same port afterwards), which section 2 forbids, and on Linux it releases a port the system chose. A socket on an
+/// automatic port is replaced by a new one when its session ends; a socket on a fixed port stays associated with
+/// the old peer, whose datagrams the address rule drops, until the next session connects it again.
 #[cfg(not(all(target_os = "wasi", target_env = "p2")))]
-struct Udp(UdpSocket);
+struct Udp {
+    socket: UdpSocket,
+    /// The address the socket is connected to, if any.
+    connected: Option<SocketAddr>,
+}
 
 #[cfg(not(all(target_os = "wasi", target_env = "p2")))]
 impl Udp {
     fn bind(addr: SocketAddr) -> io::Result<Self> {
-        let udp = UdpSocket::bind(addr)?;
-        request_recv_buffer(&udp, RECV_BUFFER_BYTES);
-        udp.set_nonblocking(true)?;
-        Ok(Self(udp))
+        let socket = UdpSocket::bind(addr)?;
+        request_recv_buffer(&socket, RECV_BUFFER_BYTES);
+        socket.set_nonblocking(true)?;
+        Ok(Self {
+            socket,
+            connected: None,
+        })
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.0.local_addr()
+        self.socket.local_addr()
+    }
+
+    /// Has the system deliver only `peer`'s datagrams from now on. Best effort (a SHOULD of section 2): a socket
+    /// that cannot be connected stays as it was, and the address rule and the per-poll bound still hold.
+    fn connect(&mut self, peer: SocketAddr) {
+        self.connected = self.socket.connect(peer).ok().map(|()| peer);
+    }
+
+    fn is_connected(&self) -> bool {
+        self.connected.is_some()
     }
 
     fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        self.0.recv_from(buf)
+        self.socket.recv_from(buf)
     }
 
     fn send_to(&self, data: &[u8], addr: SocketAddr) -> io::Result<usize> {
-        self.0.send_to(data, addr)
+        // macOS and the BSDs refuse a destination on a connected socket (`EISCONN`).
+        if self.connected == Some(addr) {
+            self.socket.send(data)
+        } else {
+            self.socket.send_to(data, addr)
+        }
     }
 }
 
@@ -1623,6 +1708,16 @@ impl Udp {
         Ok(self.local)
     }
 
+    /// Not done on WASI: re-associating the streams of a WASI socket first dissolves the old association, which on
+    /// a Linux host releases a port the system chose (contract section 2), and this implementation's WASI socket has
+    /// not been run connected. The socket stays unconnected, so the address rule and [`MAX_DATAGRAMS_PER_POLL`] are
+    /// what bound other senders' datagrams (section 2: the backstop where the socket is not connected).
+    fn connect(&mut self, _peer: SocketAddr) {}
+
+    fn is_connected(&self) -> bool {
+        false
+    }
+
     /// One datagram, or `WouldBlock`. Like the OS, it cuts a datagram that does not fit `buf` and says so
     /// only by the length it returns.
     fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
@@ -1711,6 +1806,14 @@ fn random_session() -> Option<u32> {
 impl Link {
     /// Listens on `127.0.0.1:control_port` and waits, in [`Link::poll`], for one guest at a time.
     ///
+    /// Any local process can connect to that port, so a connection proves nothing until its first line has been
+    /// read (contract section 2, revision 8). While no session is live the host holds up to four connections that
+    /// have not sent a complete line yet, and the first whose first line is an acceptable `hello` becomes the
+    /// session; the others are then told `busy`. A fifth connection displaces the oldest, which is closed with a
+    /// `bye`. Each poll accepts at most eight connections and reads each at once, so a guest that sends its
+    /// `hello` as soon as it is connected is never the one displaced, and the host holds at most sixteen sockets
+    /// while they close. While a session is live every other connection is told `busy`, as before.
+    ///
     /// With [`LinkConfig::token`] the host refuses every guest whose `hello` does not carry that token,
     /// with `bye` [`UNAUTHORIZED`]. With [`LinkConfig::endpoint_file`] it writes the endpoint file once
     /// its sockets are bound (generating a token if it has none) and fails if it cannot.
@@ -1774,9 +1877,12 @@ impl Link {
             stats: Stats::default(),
             out: Vec::with_capacity(MAX_DATAGRAM),
             closing: Vec::new(),
+            candidates: VecDeque::new(),
+            last_poll: now,
             collision_queue: VecDeque::new(),
             last_camera: None,
             entities: HashMap::new(),
+            sent_pose_times: HashMap::new(),
             spawn_ignored_logged: false,
             last_collision: None,
             assembly: None,
@@ -1842,6 +1948,8 @@ impl Link {
     /// (`wasm32-wasip2`) connects here and waits up to 100 ms for a host that does not accept.
     pub fn poll(&mut self) -> Vec<Event> {
         let now = Instant::now();
+        let since_last = now.duration_since(std::mem::replace(&mut self.last_poll, now));
+        self.after_a_pause(since_last, now);
         self.closing.retain_mut(|c| c.pump(now));
         let parked = if cfg!(target_os = "wasi") {
             reap_parked()
@@ -1854,6 +1962,30 @@ impl Link {
         self.pump_collision();
         self.poll_timers(now);
         std::mem::take(&mut self.events)
+    }
+
+    /// Contract section 7, revision 8: a side that finds more than a timeout between two of its own polls was not
+    /// running (suspended, stopped in a debugger, a machine that slept) and cannot judge the other side's silence
+    /// by that timeout. Every wait by which it judges the other side starts again at this poll: the watchdog, a
+    /// host's wait for a candidate's first line and a guest's wait for the host's `hello`. A shorter gap counts
+    /// as it always did.
+    fn after_a_pause(&mut self, since_last: Duration, now: Instant) {
+        if since_last > self.cfg.timeout {
+            for c in &mut self.candidates {
+                c.since = now;
+            }
+            if let Conn::Handshake { since, .. } = &mut self.conn {
+                *since = now;
+            }
+        }
+        if let Conn::Live {
+            last_heard, peer, ..
+        } = &mut self.conn
+        {
+            if since_last > peer.timeout {
+                *last_heard = now;
+            }
+        }
     }
 
     fn hello(&self, protocol: u16, session: Option<u32>) -> Control {
@@ -1875,8 +2007,7 @@ impl Link {
     }
 
     fn poll_connect(&mut self, now: Instant, full: bool) {
-        if let Some(listener) = &self.listener {
-            let mut busy = Vec::new();
+        if self.listener.is_some() {
             const CAPACITY_ERROR: &str =
                 "not accepting: peers that stopped reading still hold earlier connections";
             // Capacity notices are temporary; local control errors survive until a successful handshake.
@@ -1885,25 +2016,48 @@ impl Link {
             } else if !full && self.last_error.as_deref() == Some(CAPACITY_ERROR) {
                 self.last_error = None;
             }
-            loop {
+            // The candidates already held are read first, oldest first, before anything new is accepted
+            // (contract section 2, revision 8).
+            let held = std::mem::take(&mut self.candidates);
+            for c in held {
+                if self.is_connected() {
+                    self.retire(c.ctl, Some("busy".into()), now);
+                } else if let Some(c) = self.read_candidate(c, now) {
+                    self.candidates.push_back(c);
+                }
+            }
+            for _ in 0..MAX_ACCEPTS_PER_POLL {
                 // With [`PARKED_LIMIT`] sockets parked nobody is taken in; a guest waits in the backlog.
                 if full {
                     break;
                 }
+                let Some(listener) = &self.listener else {
+                    break;
+                };
                 let stream = match listener.accept() {
                     Ok((s, _)) => s,
                     Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                     Err(_) => break,
                 };
                 let Ok(ctl) = Ctl::new(stream) else { continue };
-                if matches!(self.conn, Conn::Idle { .. }) {
-                    self.conn = Conn::Handshake { ctl, since: now };
-                } else {
-                    busy.push(ctl);
+                if self.is_connected() {
+                    // Answered before anything of it is read (sections 2 and 8, `bye`).
+                    self.retire(ctl, Some("busy".into()), now);
+                    continue;
                 }
-            }
-            for ctl in busy {
-                self.retire(ctl, Some("busy".into()), now);
+                if self.candidates.len() >= MAX_CANDIDATES {
+                    // Its own reason, not `busy`: no session is live, and the peer may connect again.
+                    let oldest = self.candidates.pop_front().expect("MAX_CANDIDATES > 0");
+                    self.retire(
+                        oldest.ctl,
+                        Some("no first line before newer connections arrived".into()),
+                        now,
+                    );
+                }
+                // Read at once, before the next connection is accepted.
+                if let Some(c) = self.read_candidate(Candidate { ctl, since: now }, now) {
+                    self.candidates.push_back(c);
+                }
             }
             return;
         }
@@ -2021,6 +2175,11 @@ impl Link {
         }
         let mut c = Closing::new(ctl, now);
         if c.pump(now) {
+            // At most MAX_CLOSING (contract sections 2 and 6.1, revision 8): the oldest is closed at once, without
+            // the rest of its drain, so connections that never read cannot cost a socket each for LINGER.
+            if self.closing.len() >= MAX_CLOSING {
+                self.closing.remove(0);
+            }
             self.closing.push(c);
         }
     }
@@ -2069,32 +2228,45 @@ impl Link {
             *last_heard = now;
         }
         if let Control::Bye { reason } = &msg {
-            return Err((format!("peer said bye: {reason}"), false));
+            return Err((peer_said_bye(reason), false));
         }
         if matches!(self.conn, Conn::Handshake { .. }) {
+            // Guest: the host's hello. (A host reads the first line of a candidate in `read_candidate`.)
             let Control::Hello(h) = msg else {
-                return Err(("expected hello".into(), true));
+                return Err(("expected hello as the first line".into(), true));
             };
-            return self.on_hello(h, now);
+            let (peer, reply) = self.check_hello(h).map_err(|reason| (reason, true))?;
+            let Conn::Handshake { ctl, since } =
+                std::mem::replace(&mut self.conn, Conn::Idle { next_try: now })
+            else {
+                unreachable!("checked above")
+            };
+            return self
+                .start_session(ctl, peer, reply, now)
+                .map_err(|(reason, ctl)| {
+                    self.conn = Conn::Handshake { ctl, since };
+                    (reason, true)
+                });
         }
         match msg {
             Control::Hello(_) => return Err(("second hello".into(), true)),
-            Control::Spawn(s) => {
+            Control::Spawn(mut s) => {
                 // A second spawn of a live id replaces the first; a new id needs a free place.
-                if !self.entities.contains_key(&s.entity) {
-                    if self.entities.len() >= MAX_ENTITIES {
-                        self.stats.spawn_ignored += 1;
-                        if !std::mem::replace(&mut self.spawn_ignored_logged, true) {
-                            eprintln!(
-                                "rewrite-bridge: the peer has {MAX_ENTITIES} live entities; \
-                                 further spawns are ignored (entity {} and later ones)",
-                                s.entity
-                            );
-                        }
-                        return Ok(());
+                if !self.entities.contains_key(&s.entity) && self.entities.len() >= MAX_ENTITIES {
+                    self.stats.spawn_ignored += 1;
+                    if !std::mem::replace(&mut self.spawn_ignored_logged, true) {
+                        eprintln!(
+                            "rewrite-bridge: the peer has {MAX_ENTITIES} live entities; \
+                             further spawns are ignored (entity {} and later ones)",
+                            s.entity
+                        );
                     }
-                    self.entities.insert(s.entity, 0);
+                    return Ok(());
                 }
+                // A new entity has no pose yet, and neither has one that replaces a live entity: its next pose
+                // is used whatever its time (contract sections 7 and 8, `spawn`, revision 8).
+                self.entities.insert(s.entity, 0);
+                s.name = s.name.as_deref().map(for_people);
                 self.events.push(Event::Spawn(s));
             }
             Control::Despawn { entity } => {
@@ -2117,7 +2289,67 @@ impl Link {
         Ok(())
     }
 
-    fn on_hello(&mut self, h: Hello, now: Instant) -> Result<(), (String, bool)> {
+    /// Host: reads candidate `c` and acts on its first line, if a complete one has arrived (contract section 2,
+    /// revision 8). Returns the candidate if it still is one. A first line that is an acceptable `hello` makes it
+    /// the session, and every other candidate is answered `busy`; any other first line is refused as section 6
+    /// says, and the other candidates are not affected.
+    fn read_candidate(&mut self, mut c: Candidate, now: Instant) -> Option<Candidate> {
+        let (lines, end) = c.ctl.read_lines();
+        let mut lines = lines.into_iter();
+        let Some(first) = lines.next() else {
+            return match end {
+                None => Some(c),
+                Some((reason, bye)) => self.refuse(c.ctl, reason, bye, now),
+            };
+        };
+        self.stats.lines_received += 1;
+        let hello = match Control::parse(&first) {
+            Ok(Control::Hello(h)) => h,
+            Ok(Control::Bye { reason }) => {
+                return self.refuse(c.ctl, peer_said_bye(&reason), false, now)
+            }
+            Ok(_) => {
+                return self.refuse(c.ctl, "expected hello as the first line".into(), true, now)
+            }
+            Err(e) => return self.refuse(c.ctl, format!("protocol error: {e}"), true, now),
+        };
+        let (peer, reply) = match self.check_hello(hello) {
+            Ok(p) => p,
+            Err(reason) => return self.refuse(c.ctl, reason, true, now),
+        };
+        if let Err((reason, ctl)) = self.start_session(c.ctl, peer, reply, now) {
+            return self.refuse(ctl, reason, true, now);
+        }
+        for other in std::mem::take(&mut self.candidates) {
+            self.retire(other.ctl, Some("busy".into()), now);
+        }
+        // What came after the hello in the same read belongs to the session.
+        for line in lines {
+            if !self.is_connected() {
+                return None;
+            }
+            self.stats.lines_received += 1;
+            if let Err((reason, bye)) = self.on_line(&line, now) {
+                self.end(reason, bye);
+            }
+        }
+        if let (Some((reason, bye)), true) = (end, self.is_connected()) {
+            self.end(reason, bye);
+        }
+        None
+    }
+
+    /// Host: closes a candidate whose handshake failed, with a `bye` when the flag is set, and reports it.
+    fn refuse(&mut self, ctl: Ctl, reason: String, bye: bool, now: Instant) -> Option<Candidate> {
+        self.retire(ctl, bye.then(|| reason.clone()), now);
+        self.events.push(Event::HandshakeFailed { reason });
+        None
+    }
+
+    /// The checks of contract section 6 on the peer's `hello`, the token first (section 6.2). Gives the peer and,
+    /// for a host, its reply. The error is a fixed text, which quotes nothing from the line (section 8, `bye`,
+    /// revision 8): it names the rule, never the value.
+    fn check_hello(&self, h: Hello) -> Result<(PeerInfo, Option<Control>), String> {
         // The token first, before any check whose answer would tell an unauthenticated peer something
         // (contract section 6.2). The answer never quotes either token.
         if self.role == Role::Host {
@@ -2127,7 +2359,7 @@ impl Link {
                         && token_equal(got.as_bytes(), want.as_bytes())
                 });
                 if !ok {
-                    return Err((UNAUTHORIZED.to_owned(), true));
+                    return Err(UNAUTHORIZED.to_owned());
                 }
             }
         }
@@ -2136,21 +2368,13 @@ impl Link {
             Role::Guest => Role::Host,
         };
         if h.role != expected {
-            return Err((format!("peer claims role {}", h.role.as_str()), true));
+            return Err(format!("role is not {}", expected.as_str()));
         }
         if h.udp_port == 0 {
-            return Err(("peer announced udp_port 0".into(), true));
+            return Err("udp_port outside 1 to 65535".into());
         }
         if !HEARTBEAT_MS_RANGE.contains(&h.heartbeat_ms) {
-            return Err((
-                format!(
-                    "peer announced heartbeat_ms {}, outside {}..={}",
-                    h.heartbeat_ms,
-                    HEARTBEAT_MS_RANGE.start(),
-                    HEARTBEAT_MS_RANGE.end()
-                ),
-                true,
-            ));
+            return Err("heartbeat_ms outside 10 to 10000".into());
         }
         let (protocol, session) = match self.role {
             Role::Host => {
@@ -2158,37 +2382,28 @@ impl Link {
                     (MIN_PROTOCOL_VERSION, PROTOCOL_VERSION),
                     (h.min_protocol, h.protocol),
                 )
-                .ok_or_else(|| {
-                    (
-                        format!(
-                            "unsupported protocol: peer {}..={}, ours {}..={}",
-                            h.min_protocol, h.protocol, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION
-                        ),
-                        true,
-                    )
-                })?;
-                let session = random_session().ok_or_else(|| {
-                    ("no source of random bytes for the session".to_owned(), true)
-                })?;
+                .ok_or("unsupported protocol: the version ranges do not overlap")?;
+                let session =
+                    random_session().ok_or("no source of random bytes for the session")?;
                 (v, session)
             }
             Role::Guest => {
                 if !(MIN_PROTOCOL_VERSION..=PROTOCOL_VERSION).contains(&h.protocol) {
-                    return Err((
-                        format!("host chose unsupported protocol {}", h.protocol),
-                        true,
-                    ));
+                    return Err(
+                        "unsupported protocol: the host chose a version outside this side's range"
+                            .into(),
+                    );
                 }
                 let s = h
                     .session
                     .filter(|&s| s != 0)
-                    .ok_or_else(|| ("host hello without a nonzero session".to_owned(), true))?;
+                    .ok_or("host hello without a nonzero session")?;
                 (h.protocol, s)
             }
         };
         let heartbeat = Duration::from_millis(u64::from(h.heartbeat_ms));
         let peer = PeerInfo {
-            game: h.game,
+            game: for_people(&h.game),
             role: h.role,
             protocol,
             session,
@@ -2197,21 +2412,29 @@ impl Link {
             timeout: self.cfg.timeout.max(heartbeat * 4),
         };
         let reply = (self.role == Role::Host).then(|| self.hello(protocol, Some(session)));
-        let Conn::Handshake { mut ctl, .. } =
-            std::mem::replace(&mut self.conn, Conn::Idle { next_try: now })
-        else {
-            unreachable!("on_hello is only called during the handshake")
-        };
+        Ok((peer, reply))
+    }
+
+    /// Makes `ctl` the session's connection: queues the host's reply, connects the UDP socket to the peer
+    /// (contract section 2, revision 8), reports [`Event::Connected`] and sends the first heartbeat. Hands `ctl`
+    /// back if the reply cannot be sent.
+    fn start_session(
+        &mut self,
+        mut ctl: Ctl,
+        peer: PeerInfo,
+        reply: Option<Control>,
+        now: Instant,
+    ) -> Result<(), (String, Ctl)> {
         if let Some(reply) = reply {
             if !ctl.queue(&reply) {
-                self.conn = Conn::Handshake { ctl, since: now };
                 self.last_error = Some("local hello control line too long".into());
-                return Err(("local hello control line too long".into(), true));
+                return Err(("local hello control line too long".into(), ctl));
             }
             self.stats.lines_sent += 1;
             let _ = ctl.flush();
         }
         self.reset_session();
+        self.udp.connect(peer.udp_addr);
         self.conn = Conn::Live {
             ctl,
             peer: peer.clone(),
@@ -2220,8 +2443,9 @@ impl Link {
         self.last_beat = now;
         self.last_error = None;
         self.events.push(Event::Connected(peer));
-        self.send(&Datagram::Heartbeat)
-            .map_err(|e| (e.to_string(), true))?;
+        if let Err(e) = self.send(&Datagram::Heartbeat) {
+            self.end(e.to_string(), true);
+        }
         Ok(())
     }
 
@@ -2229,6 +2453,7 @@ impl Link {
         self.focus = Role::Host;
         self.last_camera = None;
         self.entities.clear();
+        self.sent_pose_times.clear();
         self.spawn_ignored_logged = false;
         self.collision_queue.clear();
         self.last_collision = None;
@@ -2250,6 +2475,9 @@ impl Link {
             self.retire(ctl, bye.then(|| reason.clone()), now);
         }
         self.reset_session();
+        if was_live {
+            self.renew_udp();
+        }
         self.events.push(if was_live {
             Event::Lost { reason }
         } else {
@@ -2257,13 +2485,34 @@ impl Link {
         });
     }
 
+    /// After a session on a socket the system gave an automatic port (port 0 configured), a new socket on a new
+    /// automatic port, so that the old one never has to be disconnected (contract section 2, revision 8; see
+    /// [`Udp`]). The next `hello` announces the new port. A socket on a fixed port is kept, and the next session
+    /// connects it again. If no new socket can be had, the old one is kept too.
+    fn renew_udp(&mut self) {
+        if self.cfg.udp_port != 0 || !self.udp.is_connected() {
+            return;
+        }
+        if let Ok(udp) = Udp::bind(localhost(0)) {
+            self.udp = udp;
+        }
+    }
+
     fn poll_udp(&mut self, now: Instant) {
         let mut buf = [0u8; 2 * MAX_DATAGRAM];
-        for _ in 0..MAX_DATAGRAMS_PER_POLL {
+        // Bounded per poll (contract section 2, revision 8): with no session none of them can be the peer's.
+        let budget = if self.is_connected() {
+            MAX_DATAGRAMS_PER_POLL
+        } else {
+            MAX_DATAGRAMS_WITHOUT_SESSION
+        };
+        for _ in 0..budget {
             let (n, from) = match self.udp.recv_from(&mut buf) {
                 Ok(r) => r,
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                // Windows reports ICMP port-unreachable from earlier sends here; skip it.
+                // An unreachable peer port (`ECONNREFUSED`, `WSAECONNRESET`, which a connected socket in particular
+                // reports for an earlier send) is a lost datagram, not the end of the session; the watchdog decides
+                // (contract section 2, revision 8). Any other error costs this poll one datagram of its budget.
                 Err(_) => continue,
             };
             let Conn::Live {
@@ -2315,12 +2564,14 @@ impl Link {
             }
             Datagram::Pose(mut poses) => {
                 let (mut stale, mut unknown) = (0u64, 0u64);
+                // In record order (section 9.4): a pose older than the last one used is dropped, unless it has the
+                // TELEPORT flag, which starts the entity's order again at its own time (section 7, revision 8).
                 poses.retain(|p| match self.entities.get_mut(&p.entity) {
                     None => {
                         unknown += 1;
                         false
                     }
-                    Some(last) if p.time_us >= *last => {
+                    Some(last) if p.time_us >= *last || p.flags & POSE_TELEPORT != 0 => {
                         *last = p.time_us;
                         true
                     }
@@ -2390,6 +2641,21 @@ impl Link {
     }
 
     fn poll_timers(&mut self, now: Instant) {
+        // Host: a candidate that nothing displaced has the host's own timeout for its first line (contract
+        // sections 2 and 6, revision 8).
+        if self
+            .candidates
+            .iter()
+            .any(|c| now.duration_since(c.since) > self.cfg.timeout)
+        {
+            for c in std::mem::take(&mut self.candidates) {
+                if now.duration_since(c.since) > self.cfg.timeout {
+                    self.refuse(c.ctl, "no hello before the timeout".into(), true, now);
+                } else {
+                    self.candidates.push_back(c);
+                }
+            }
+        }
         match &self.conn {
             Conn::Handshake { since, .. } if now.duration_since(*since) > self.cfg.timeout => {
                 self.end("no hello before the timeout".into(), true)
@@ -2467,8 +2733,33 @@ impl Link {
     }
 
     /// Sends poses, [`MAX_POSES`] per datagram.
+    ///
+    /// An entity's pose times never go back (contract section 5, revision 8): a pose whose `time_us` is lower
+    /// than the last one sent for its entity is sent with that time plus one microsecond instead, and counted in
+    /// [`Stats::pose_time_raised`]. A wall clock that steps back is carried that way until it has caught up. A pose
+    /// with [`POSE_TELEPORT`], and the first pose after [`Link::spawn`] of the entity, may carry any time, and
+    /// start the entity's order again; the receiver does the same.
     pub fn send_poses(&mut self, poses: &[Pose]) -> Result<(), LinkError> {
-        for chunk in poses.chunks(MAX_POSES) {
+        if poses.is_empty() {
+            return Ok(());
+        }
+        if !self.is_connected() {
+            return Err(LinkError::NotConnected);
+        }
+        let mut ordered = poses.to_vec();
+        for p in &mut ordered {
+            let restart = p.flags & POSE_TELEPORT != 0;
+            match self.sent_pose_times.get(&p.entity) {
+                Some(&last) if !restart && p.time_us < last => {
+                    // The largest u64 stays itself.
+                    p.time_us = last.saturating_add(1);
+                    self.stats.pose_time_raised += 1;
+                }
+                _ => {}
+            }
+            self.sent_pose_times.insert(p.entity, p.time_us);
+        }
+        for chunk in ordered.chunks(MAX_POSES) {
             self.send(&Datagram::Pose(chunk.to_vec()))?;
         }
         Ok(())
@@ -2521,12 +2812,18 @@ impl Link {
         self.send(&Datagram::Frame(*frame)).map(|_| ())
     }
 
+    /// Announces one of this side's entities. A spawn of a live entity replaces it, and the entity's next pose
+    /// may carry any time (contract sections 5 and 8, revision 8).
     pub fn spawn(&mut self, spawn: &Spawn) -> Result<(), LinkError> {
-        self.send_control(&Control::Spawn(spawn.clone()))
+        self.send_control(&Control::Spawn(spawn.clone()))?;
+        self.sent_pose_times.remove(&spawn.entity);
+        Ok(())
     }
 
     pub fn despawn(&mut self, entity: u32) -> Result<(), LinkError> {
-        self.send_control(&Control::Despawn { entity })
+        self.send_control(&Control::Despawn { entity })?;
+        self.sent_pose_times.remove(&entity);
+        Ok(())
     }
 
     /// Host: gives the focus to `focus` (takes effect at once). Guest: asks the host for it.
@@ -2546,8 +2843,13 @@ impl Link {
         self.send_control(&Control::FrameChannel(channel.clone()))
     }
 
-    /// Ends the session with a `bye`. A guest reconnects after [`LinkConfig::reconnect`].
+    /// Ends the session with a `bye`. A guest reconnects after [`LinkConfig::reconnect`]. A host with no session
+    /// closes the connections it holds that have not sent their `hello` yet, with the same `bye`.
     pub fn disconnect(&mut self, reason: &str) {
+        let now = Instant::now();
+        for c in std::mem::take(&mut self.candidates) {
+            self.retire(c.ctl, Some(reason.to_owned()), now);
+        }
         if self.ctl().is_some() {
             self.end(reason.to_owned(), true);
             self.events.pop(); // The caller knows; don't report its own disconnect back.
@@ -2584,6 +2886,9 @@ impl Drop for Link {
             }
         }
         let now = Instant::now();
+        for c in std::mem::take(&mut self.candidates) {
+            self.retire(c.ctl, Some("closing".into()), now);
+        }
         if let Conn::Handshake { ctl, .. } | Conn::Live { ctl, .. } =
             std::mem::replace(&mut self.conn, Conn::Idle { next_try: now })
         {
@@ -2859,13 +3164,30 @@ fn check_endpoint_meta(m: &std::fs::Metadata) -> io::Result<()> {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         if m.permissions().mode() & 0o077 != 0 {
             return Err(io::Error::new(
                 ErrorKind::PermissionDenied,
                 "endpoint file: group or others have permissions on it",
             ));
         }
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        check_endpoint_owner(m.uid(), unsafe { libc::geteuid() })?;
+    }
+    Ok(())
+}
+
+/// Revision 8 (contract section 6.2): the endpoint file must belong to the reader's effective user. A guest that
+/// can read other users' owner-only files (root, or one that a capability or an ACL lets) would otherwise trust a
+/// file that another user wrote with mode 0600. A host writes the file as the user that runs it, so no correct
+/// host is refused.
+#[cfg(unix)]
+fn check_endpoint_owner(owner: u32, euid: u32) -> io::Result<()> {
+    if owner != euid {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "endpoint file: it belongs to another user",
+        ));
     }
     Ok(())
 }
@@ -3040,12 +3362,19 @@ impl FrameWriter {
             .checked_mul(u64::from(slots))
             .and_then(|n| n.checked_add(FILE_HEADER_LEN as u64))
             .ok_or_else(|| invalid("the file size overflows"))?;
+        #[cfg(windows)]
+        check_windows_sender_path(path)?;
         // `create_new`: an existing file (a peer may still map it) is never truncated or reused.
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(path)?;
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create_new(true);
+        // Owner-only from the moment it exists, never a chmod afterwards (contract section 9.6, revision 8): the
+        // file holds what the game shows. On Windows the per-user temporary directory's ACL does that.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(path)?;
         if let Err(e) = file.set_len(len) {
             drop(file);
             let _ = std::fs::remove_file(path);
@@ -3248,6 +3577,10 @@ fn lock_at<'a, T>(map: *const T, base: usize) -> &'a AtomicU64 {
 /// between. On Unix the handle must be the very file that was checked.
 fn open_regular(path: &Path) -> io::Result<File> {
     let bad = |m: &str| io::Error::new(ErrorKind::InvalidInput, m.to_owned());
+    // Before any file-system call: merely looking a UNC or device path up makes Windows go to the network,
+    // offering the user's credentials, or open a pipe or a device (contract section 9.6, item 5, revision 8).
+    #[cfg(windows)]
+    check_windows_receiver_path(path)?;
     if !path.is_absolute() {
         return Err(bad("the pixel file path is not absolute"));
     }
@@ -3275,6 +3608,93 @@ fn open_regular(path: &Path) -> io::Result<File> {
         }
     }
     Ok(file)
+}
+
+/// Contract section 9.6, item 5 (revision 8), the part that needs no system call: is `path` a drive-letter path,
+/// `X:\...` or `X:/...` or the same as `\\?\X:\...`, whose last component is not a name Windows reserves for a
+/// device? Everything else, UNC paths (`\\server\share`, `\\?\UNC\...`), device paths (`\\.\...`,
+/// `\\?\GLOBALROOT\...`) and every other `\\?\` form, is refused. Plain string work, so it is tested on every
+/// platform; only Windows calls it.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_path_is_drive_letter(path: &str) -> bool {
+    let (rest, verbatim) = match path.strip_prefix(r"\\?\") {
+        Some(rest) => (rest, true),
+        None => (path, false),
+    };
+    let b = rest.as_bytes();
+    let separator = |c: u8| c == b'\\' || (!verbatim && c == b'/');
+    if b.len() < 4 || !b[0].is_ascii_alphabetic() || b[1] != b':' || !separator(b[2]) {
+        return false;
+    }
+    // In the verbatim form `/` is not a separator but part of a name, which no file on a drive can have.
+    if verbatim && rest.contains('/') {
+        return false;
+    }
+    let last = rest.rsplit(['\\', '/']).next().unwrap_or("");
+    // A reserved name is one with or without an extension; Windows also ignores trailing spaces before it.
+    let stem = last.split('.').next().unwrap_or("").trim_end_matches(' ');
+    const RESERVED: [&str; 4] = ["CON", "PRN", "AUX", "NUL"];
+    let numbered = |prefix: &str| {
+        stem.len() == 4
+            && stem.as_bytes()[..3].eq_ignore_ascii_case(prefix.as_bytes())
+            && matches!(stem.as_bytes()[3], b'1'..=b'9')
+    };
+    !(last.is_empty()
+        || RESERVED.iter().any(|r| stem.eq_ignore_ascii_case(r))
+        || numbered("COM")
+        || numbered("LPT"))
+}
+
+/// The drive of a path that passed [`windows_path_is_drive_letter`] is local: `GetDriveType` gives a fixed disk or
+/// a RAM disk, not a network drive or removable media (contract section 9.6, item 5, a SHOULD). Written for Windows
+/// and not run on it by its author: it needs no handle and asks only about the drive's root, `X:\`.
+#[cfg(windows)]
+fn windows_drive_is_local(path: &str) -> bool {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDriveTypeW(root: *const u16) -> u32;
+    }
+    const DRIVE_FIXED: u32 = 3;
+    const DRIVE_RAMDISK: u32 = 6;
+    let rest = path.strip_prefix(r"\\?\").unwrap_or(path);
+    let Some(letter) = rest.chars().next() else {
+        return false;
+    };
+    let root: Vec<u16> = format!("{letter}:\\\0").encode_utf16().collect();
+    // SAFETY: a NUL-terminated UTF-16 string that lives through the call.
+    let kind = unsafe { GetDriveTypeW(root.as_ptr()) };
+    kind == DRIVE_FIXED || kind == DRIVE_RAMDISK
+}
+
+/// A receiver's check of a peer's pixel-file path on Windows, before anything touches the path.
+#[cfg(windows)]
+fn check_windows_receiver_path(path: &Path) -> io::Result<()> {
+    let bad = |m: &str| io::Error::new(ErrorKind::InvalidInput, m.to_owned());
+    let text = path
+        .to_str()
+        .ok_or_else(|| bad("the pixel file path is not Unicode"))?;
+    if !windows_path_is_drive_letter(text) {
+        return Err(bad(
+            "the pixel file path is not a drive-letter path to a file, or names a device",
+        ));
+    }
+    if !windows_drive_is_local(text) {
+        return Err(bad("the pixel file is not on a local drive"));
+    }
+    Ok(())
+}
+
+/// A sender creates its pixel file on a local drive, under a path a receiver accepts; one whose temporary
+/// directory is elsewhere has no pixel channel (contract section 9.6, revision 8).
+#[cfg(windows)]
+fn check_windows_sender_path(path: &Path) -> io::Result<()> {
+    let absolute = std::path::absolute(path)?;
+    check_windows_receiver_path(&absolute).map_err(|_| {
+        io::Error::new(
+            ErrorKind::Unsupported,
+            "the pixel file would not be on a local drive under a drive-letter path",
+        )
+    })
 }
 
 /// The pixel file header's fields after the magic.
@@ -5356,6 +5776,46 @@ mod tests {
         }
     }
 
+    /// Revision 8, section 8 "Syntax of a line" 9: a number anywhere in a line is refused when its correctly
+    /// rounded double is not finite. The boundary is 2^1024 - 2^970, halfway between the largest double and
+    /// 2^1024; serde_json without `float_roundtrip` refused the literals just below it.
+    #[test]
+    fn numbers_are_refused_exactly_when_they_round_to_infinity() {
+        let halfway = "179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587\
+                       2070963302864166928879109465555478519404026306574886715058206819089020007083836762738548458177115\
+                       3176447573027006985557136695962284291481986083493647529271907416844436551070434271155969950809304\
+                       2880177904174497792";
+        assert_eq!(halfway.len(), 309);
+        let one_below = format!("{}1", &halfway[..308]);
+        let line = |lit: &str| format!(r#"{{"type":"despawn","entity":1,"x":{lit}}}"#);
+        for lit in [
+            "1.7976931348623157e308",
+            "1.7976931348623158e308",
+            "1.797693134862315807e308",
+            "-1.797693134862315807e308",
+            "1e-400",
+            &one_below,
+        ] {
+            assert_eq!(
+                Control::parse(&line(lit)),
+                Ok(Control::Despawn { entity: 1 }),
+                "{lit}"
+            );
+        }
+        let digits_310 = format!("1{}", "0".repeat(309));
+        let nested = r#"{"type":"despawn","entity":1,"x":{"a":[1e400]}}"#.to_owned();
+        for l in [
+            line("1.797693134862315808e308"),
+            line(halfway),
+            line("1e400"),
+            line("-1e400"),
+            line(&digits_310),
+            nested,
+        ] {
+            assert!(Control::parse(&l).is_err(), "{l}");
+        }
+    }
+
     #[test]
     fn nesting_is_limited_to_127_levels_by_this_crate_not_by_serde_json() {
         let line = |n: usize, closed: bool| {
@@ -5487,6 +5947,519 @@ mod tests {
                 ..ready
             };
             assert!(r.read(&bad, &mut buf).is_err(), "{width}x{height}");
+        }
+    }
+
+    // ----- revision 8 (the shared vectors cover what a raw peer can see; these cover the bounds and states behind)
+
+    /// Everything `stream` (non-blocking) has to give right now, appended to `got`; true at end of stream.
+    fn drain_into(stream: &mut TcpStream, got: &mut Vec<u8>) -> bool {
+        let mut buf = [0u8; 1024];
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) => return true,
+                Ok(n) => got.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return false,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(_) => return true,
+            }
+        }
+    }
+
+    fn host_with(timeout: Duration) -> Link {
+        Link::host(LinkConfig {
+            control_port: 0,
+            timeout,
+            ..LinkConfig::new("host")
+        })
+        .unwrap()
+    }
+
+    fn connect_to(host: &Link) -> TcpStream {
+        let s = TcpStream::connect(host.control_addr().unwrap()).unwrap();
+        s.set_nonblocking(true).unwrap();
+        s
+    }
+
+    fn guest_hello(udp_port: u16) -> String {
+        format!(
+            "{{\"type\":\"hello\",\"role\":\"guest\",\"game\":\"raw\",\"protocol\":1,\"min_protocol\":1,\
+             \"udp_port\":{udp_port},\"heartbeat_ms\":250,\"timeout_ms\":2000}}\n"
+        )
+    }
+
+    /// Polls `link` until `f` holds, for at most `limit`; false if it never did.
+    fn poll_until(link: &mut Link, limit: Duration, mut f: impl FnMut(&mut Link) -> bool) -> bool {
+        let end = Instant::now() + limit;
+        loop {
+            link.poll();
+            if f(link) {
+                return true;
+            }
+            if Instant::now() >= end {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// A session with a raw guest: its control stream and its UDP socket.
+    fn raw_session(host: &mut Link) -> (TcpStream, std::net::UdpSocket) {
+        let udp = std::net::UdpSocket::bind(localhost(0)).unwrap();
+        udp.set_nonblocking(true).unwrap();
+        let mut tcp = connect_to(host);
+        tcp.write_all(guest_hello(udp.local_addr().unwrap().port()).as_bytes())
+            .unwrap();
+        assert!(poll_until(host, Duration::from_secs(2), |h| h.is_connected()));
+        (tcp, udp)
+    }
+
+    #[test]
+    fn a_host_holds_four_candidates_and_a_fifth_displaces_the_oldest() {
+        let mut host = host_with(Duration::from_secs(30));
+        let mut conns: Vec<(TcpStream, Vec<u8>, bool)> = Vec::new();
+        for i in 0..6 {
+            conns.push((connect_to(&host), Vec::new(), false));
+            let want = (i + 1).min(MAX_CANDIDATES);
+            assert!(poll_until(&mut host, Duration::from_secs(2), |h| h
+                .candidates
+                .len()
+                == want
+                && h.stats.lines_sent as usize
+                    == (i + 1).saturating_sub(MAX_CANDIDATES)));
+        }
+        // The two oldest were closed with a bye of their own reason, not `busy`; the others are still held.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !(conns[0].2 && conns[1].2) {
+            host.poll();
+            for (s, got, ended) in &mut conns[..2] {
+                *ended = *ended || drain_into(s, got);
+            }
+            assert!(Instant::now() < deadline, "the oldest were not closed");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        for (_, got, _) in &conns[..2] {
+            let text = String::from_utf8_lossy(got);
+            assert!(text.contains("\"bye\"") && !text.contains("busy"), "{text}");
+        }
+        for (s, got, _) in &mut conns[2..] {
+            assert!(!drain_into(s, got) && got.is_empty());
+        }
+        // The second oldest held now sends its hello and becomes the session; the newer ones are told `busy`.
+        let udp = std::net::UdpSocket::bind(localhost(0)).unwrap();
+        conns[3]
+            .0
+            .write_all(guest_hello(udp.local_addr().unwrap().port()).as_bytes())
+            .unwrap();
+        assert!(poll_until(&mut host, Duration::from_secs(2), |h| h.is_connected()));
+        assert!(host.candidates.is_empty());
+        for i in [2, 4, 5] {
+            let (s, got, ended) = &mut conns[i];
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !*ended {
+                host.poll();
+                *ended = drain_into(s, got);
+                assert!(Instant::now() < deadline, "connection {i} was not closed");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(String::from_utf8_lossy(got).contains("\"busy\""), "{i}");
+        }
+    }
+
+    #[test]
+    fn a_poll_accepts_at_most_eight_connections() {
+        let mut host = host_with(Duration::from_secs(30));
+        // All twenty are in the listener's backlog before the poll: a loopback connect returns once the system has
+        // completed the handshake, which is what puts the connection there.
+        let conns: Vec<TcpStream> = (0..20).map(|_| connect_to(&host)).collect();
+        host.poll();
+        // Four are held, and the four they displaced are closing (their peers neither read nor close).
+        assert_eq!(host.candidates.len(), MAX_CANDIDATES);
+        assert_eq!(
+            host.candidates.len() + host.closing.len(),
+            MAX_ACCEPTS_PER_POLL
+        );
+        host.poll();
+        assert_eq!(
+            host.candidates.len() + host.closing.len(),
+            2 * MAX_ACCEPTS_PER_POLL
+        );
+        drop(conns);
+    }
+
+    #[test]
+    fn a_host_holds_at_most_sixteen_closing_sockets() {
+        let mut host = host_with(Duration::from_secs(30));
+        let (_tcp, _udp) = raw_session(&mut host);
+        const FLOOD: usize = 3 * MAX_CLOSING;
+        let mut flood: Vec<(TcpStream, Vec<u8>, bool)> = (0..FLOOD)
+            .map(|_| (connect_to(&host), Vec::new(), false))
+            .collect();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while flood.iter().any(|(_, _, ended)| !ended) {
+            host.poll();
+            assert!(
+                host.closing.len() <= MAX_CLOSING,
+                "{} closing",
+                host.closing.len()
+            );
+            for (s, got, ended) in &mut flood {
+                *ended = *ended || drain_into(s, got);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{} of {FLOOD} connections were never closed",
+                flood.iter().filter(|(_, _, e)| !e).count()
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(host.is_connected(), "the session survives the flood");
+        // Every one was answered `busy` before it was closed: the bye is written before any drain begins.
+        assert!(flood
+            .iter()
+            .all(|(_, got, _)| String::from_utf8_lossy(got).contains("\"busy\"")));
+    }
+
+    #[test]
+    fn datagrams_read_per_poll_are_bounded() {
+        let mut host = host_with(Duration::from_secs(30));
+        let to = host.udp_addr().unwrap();
+        let stranger = std::net::UdpSocket::bind(localhost(0)).unwrap();
+        for _ in 0..100 {
+            stranger.send_to(&[7u8; 24], to).unwrap();
+        }
+        // Loopback delivers before `send_to` returns; the pause is a margin for a loaded machine.
+        std::thread::sleep(Duration::from_millis(200));
+        host.poll();
+        assert_eq!(host.stats.foreign, MAX_DATAGRAMS_WITHOUT_SESSION as u64);
+        host.poll();
+        assert_eq!(host.stats.foreign, 100);
+
+        let (_tcp, udp) = raw_session(&mut host);
+        let session = host.peer().unwrap().session;
+        let mut beat = Vec::new();
+        let header = Header {
+            version: 1,
+            flags: 0,
+            session,
+            seq: 0,
+            time_us: 0,
+        };
+        encode_datagram(&header, &Datagram::Heartbeat, &mut beat).unwrap();
+        let to = host.udp_addr().unwrap();
+        let mut sent = 0;
+        while sent < 1100 && udp.send_to(&beat, to).is_ok() {
+            sent += 1;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        let before = host.stats.datagrams_received;
+        host.poll();
+        let first = host.stats.datagrams_received - before;
+        for _ in 0..4 {
+            host.poll();
+        }
+        let all = host.stats.datagrams_received - before;
+        // How many of them the system kept depends on its buffer (Linux grants less than asked for): the bound can
+        // only be seen where more than 1024 were waiting.
+        if all > MAX_DATAGRAMS_PER_POLL as u64 {
+            assert_eq!(first, MAX_DATAGRAMS_PER_POLL as u64, "{all} were waiting");
+        } else {
+            assert_eq!(first, all);
+        }
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    #[test]
+    fn the_udp_socket_is_connected_to_the_peer_and_renewed_after_an_automatic_port() {
+        let mut host = host_with(Duration::from_secs(30));
+        let first_port = host.udp_addr().unwrap().port();
+        let (mut tcp, udp) = raw_session(&mut host);
+        assert!(host.udp.is_connected());
+        let session = host.peer().unwrap().session;
+        let mut beat = Vec::new();
+        let header = Header {
+            version: 1,
+            flags: 0,
+            session,
+            seq: 0,
+            time_us: 0,
+        };
+        encode_datagram(&header, &Datagram::Heartbeat, &mut beat).unwrap();
+        // A stranger's datagram never reaches the host: the system drops it.
+        let stranger = std::net::UdpSocket::bind(localhost(0)).unwrap();
+        stranger.send_to(&beat, host.udp_addr().unwrap()).unwrap();
+        udp.send_to(&beat, host.udp_addr().unwrap()).unwrap();
+        assert!(poll_until(&mut host, Duration::from_secs(2), |h| h
+            .stats
+            .datagrams_received
+            == 1));
+        std::thread::sleep(Duration::from_millis(50));
+        host.poll();
+        assert_eq!(host.stats.foreign, 0);
+        // The session ends: an automatic port gives way to a new socket on a new port, never disconnected.
+        tcp.write_all(b"{\"type\":\"bye\"}\n").unwrap();
+        assert!(poll_until(&mut host, Duration::from_secs(2), |h| !h.is_connected()));
+        assert!(!host.udp.is_connected());
+        let second_port = host.udp_addr().unwrap().port();
+        assert_ne!(second_port, first_port);
+        // The next session announces and uses the new port.
+        let udp2 = std::net::UdpSocket::bind(localhost(0)).unwrap();
+        let mut tcp2 = connect_to(&host);
+        tcp2.write_all(guest_hello(udp2.local_addr().unwrap().port()).as_bytes())
+            .unwrap();
+        assert!(poll_until(&mut host, Duration::from_secs(2), |h| h.is_connected()));
+        let mut got = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !String::from_utf8_lossy(&got).contains('\n') {
+            drain_into(&mut tcp2, &mut got);
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let reply: Value = serde_json::from_slice(&got[..got.len() - 1]).unwrap();
+        assert_eq!(reply["udp_port"], u64::from(second_port));
+        udp2.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut buf = [0u8; 64];
+        let (_, from) = udp2.recv_from(&mut buf).unwrap();
+        assert_eq!(from.port(), second_port);
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    #[test]
+    fn a_fixed_udp_port_is_kept_and_connected_again() {
+        let port = std::net::UdpSocket::bind(localhost(0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut host = Link::host(LinkConfig {
+            control_port: 0,
+            udp_port: port,
+            timeout: Duration::from_secs(30),
+            ..LinkConfig::new("host")
+        })
+        .unwrap();
+        for _ in 0..2 {
+            let (mut tcp, udp) = raw_session(&mut host);
+            assert_eq!(host.udp_addr().unwrap().port(), port);
+            udp.set_nonblocking(false).unwrap();
+            udp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut buf = [0u8; 64];
+            let (_, from) = udp.recv_from(&mut buf).unwrap();
+            assert_eq!(from.port(), port);
+            tcp.write_all(b"{\"type\":\"bye\"}\n").unwrap();
+            assert!(poll_until(&mut host, Duration::from_secs(2), |h| !h.is_connected()));
+            assert_eq!(host.udp_addr().unwrap(), localhost(port));
+        }
+    }
+
+    #[test]
+    fn an_unreachable_peer_port_is_a_lost_datagram_not_the_end() {
+        let mut host = Link::host(LinkConfig {
+            control_port: 0,
+            heartbeat: Duration::from_millis(10),
+            timeout: Duration::from_secs(30),
+            ..LinkConfig::new("host")
+        })
+        .unwrap();
+        let gone = std::net::UdpSocket::bind(localhost(0)).unwrap();
+        let gone_port = gone.local_addr().unwrap().port();
+        drop(gone);
+        let mut tcp = connect_to(&host);
+        tcp.write_all(guest_hello(gone_port).as_bytes()).unwrap();
+        assert!(poll_until(&mut host, Duration::from_secs(2), |h| h.is_connected()));
+        // Fifty heartbeats into a closed port, each answered by the system with port unreachable.
+        let mut events = Vec::new();
+        let end = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < end {
+            events.extend(host.poll());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(host.is_connected(), "{events:?}");
+        assert!(events.iter().all(|e| !matches!(e, Event::Lost { .. })));
+        assert!(host.stats.datagrams_sent + host.stats.send_dropped > 20);
+    }
+
+    /// Moves `link`'s idea of the previous poll and of the peer's last word `ago` into the past, as if it had not
+    /// run for that long (`poll` itself measures with the real clock).
+    fn age(link: &mut Link, poll_ago: Duration, heard_ago: Duration) {
+        let now = Instant::now();
+        link.last_poll = now.checked_sub(poll_ago).unwrap();
+        let then = now.checked_sub(heard_ago).unwrap();
+        for c in &mut link.candidates {
+            c.since = then;
+        }
+        match &mut link.conn {
+            Conn::Live { last_heard, .. } => *last_heard = then,
+            Conn::Handshake { since, .. } => *since = then,
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn a_pause_of_this_side_is_not_the_peers_silence() {
+        let timeout = Duration::from_millis(400);
+        let long = Duration::from_secs(2);
+        // Watchdog: two seconds without a poll, two seconds without a word: the silence counts from now.
+        let mut host = host_with(timeout);
+        let (_tcp, _udp) = raw_session(&mut host);
+        age(&mut host, long, long);
+        host.poll();
+        assert!(host.is_connected());
+        // A gap shorter than the timeout counts as it always did.
+        age(&mut host, Duration::from_millis(100), long);
+        host.poll();
+        assert!(!host.is_connected());
+
+        // A host's wait for a candidate's first line.
+        let mut host = host_with(timeout);
+        let _silent = connect_to(&host);
+        assert!(poll_until(&mut host, Duration::from_secs(2), |h| h
+            .candidates
+            .len()
+            == 1));
+        age(&mut host, long, long);
+        host.poll();
+        assert_eq!(host.candidates.len(), 1);
+        age(&mut host, Duration::from_millis(100), long);
+        host.poll();
+        assert!(host.candidates.is_empty());
+
+        // A guest's wait for the host's hello.
+        let listener = TcpListener::bind(localhost(0)).unwrap();
+        let mut guest = Link::guest(LinkConfig {
+            control_port: listener.local_addr().unwrap().port(),
+            timeout,
+            ..LinkConfig::new("guest")
+        })
+        .unwrap();
+        assert!(poll_until(
+            &mut guest,
+            Duration::from_secs(2),
+            |g| matches!(g.conn, Conn::Handshake { .. })
+        ));
+        age(&mut guest, long, long);
+        guest.poll();
+        assert!(matches!(guest.conn, Conn::Handshake { .. }));
+        age(&mut guest, Duration::from_millis(100), long);
+        guest.poll();
+        assert!(!matches!(guest.conn, Conn::Handshake { .. }));
+    }
+
+    #[test]
+    fn error_texts_quote_nothing_from_the_line() {
+        for line in [
+            r#"{"type":"hello","token":Zq7x}"#,
+            r#"{"type":"spawn","entity":1,"provider":"Zq7x","asset":5}"#,
+            r#"{"type":"Zq7x"#,
+            r#"{"type":"bye","Zq7x" 1}"#,
+            "{\"type\":\"bye\",\"reason\":\"Zq7x\\q\"}",
+            r#"{"type":"despawn","entity":1,"x":1e400,"Zq7x":1}"#,
+        ] {
+            let e = Control::parse(line).unwrap_err().to_string();
+            assert!(
+                !e.contains("Zq7x") && !e.contains("column") && !e.contains("line 1"),
+                "{e}"
+            );
+        }
+        let host = host_with(Duration::from_secs(2));
+        let hello = |extra: &str| {
+            let Ok(Control::Hello(h)) = Control::parse(&format!(
+                "{{\"type\":\"hello\",\"role\":\"guest\",\"game\":\"Zq7x\",\"protocol\":4321,\"min_protocol\":4321,\
+                 \"udp_port\":9,\"heartbeat_ms\":250,\"timeout_ms\":2000{extra}}}"
+            )) else {
+                panic!()
+            };
+            h
+        };
+        for h in [
+            hello(""),
+            Hello {
+                heartbeat_ms: 98765,
+                ..hello("")
+            },
+            Hello {
+                role: Role::Host,
+                ..hello("")
+            },
+        ] {
+            let e = host.check_hello(h).unwrap_err();
+            assert!(
+                !["4321", "98765", "Zq7x", "host"]
+                    .iter()
+                    .any(|x| e.contains(x)),
+                "{e}"
+            );
+        }
+    }
+
+    #[test]
+    fn text_from_the_peer_reaches_the_application_without_control_characters() {
+        assert_eq!(
+            for_people("a\u{1b}[2Jb\nforged\r\u{7}\u{7f}\u{0}\u{9f}é"),
+            "a [2Jb forged    \u{9f}é"
+        );
+        assert_eq!(peer_said_bye("x\ny"), "peer said bye: x y");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_endpoint_file_must_belong_to_the_reader() {
+        // SAFETY: geteuid has no preconditions.
+        let me = unsafe { libc::geteuid() };
+        assert!(check_endpoint_owner(me, me).is_ok());
+        let e = check_endpoint_owner(me.wrapping_add(1), me).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::PermissionDenied);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pixel_file_is_owner_only_from_the_start() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = temp_path("owner-only");
+        let _ = std::fs::remove_file(&path);
+        let w = FrameWriter::create(&path, 4, 2, 3).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+        drop(w);
+    }
+
+    #[test]
+    fn windows_pixel_paths_are_drive_letter_paths_to_files() {
+        for ok in [
+            r"C:\Users\me\AppData\Local\Temp\rewrite-bridge-1-guest-0.frames",
+            "C:/Users/me/AppData/Local/Temp/x.frames",
+            r"c:\x",
+            r"\\?\C:\Users\me\x.frames",
+            r"C:\Temp\console.frames",
+            r"C:\Temp\COM10.frames",
+            r"C:\CON\x.frames",
+            "C:\\Temp\\ab\u{e9}",
+        ] {
+            assert!(windows_path_is_drive_letter(ok), "{ok}");
+        }
+        for bad in [
+            r"\\server\share\x.frames",
+            r"\\127.0.0.1\c$\x.frames",
+            r"//server/share/x.frames",
+            r"\\?\UNC\server\share\x.frames",
+            r"\\.\pipe\rewrite-bridge",
+            r"\\.\C:\x.frames",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1\x.frames",
+            r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\x.frames",
+            r"\\?\C:/x.frames",
+            r"\??\C:\x.frames",
+            r"C:x.frames",
+            r"C:\Temp\NUL",
+            r"C:\Temp\nul.frames",
+            r"C:\Temp\CON.tar.gz",
+            r"C:\Temp\aux ",
+            r"C:\Temp\COM1.frames",
+            r"C:\Temp\lpt9",
+            r"C:\Temp\",
+            "/tmp/x.frames",
+            "",
+        ] {
+            assert!(!windows_path_is_drive_letter(bad), "{bad}");
         }
     }
 }

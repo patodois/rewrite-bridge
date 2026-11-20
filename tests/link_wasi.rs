@@ -1220,13 +1220,13 @@ fn a_collision_of_9000_bytes_that_starts_as_a_full_valid_chunk_is_malformed() {
     assert_eq!(host.stats().malformed, 1);
 }
 
-/// One poll reads at most 1024 datagrams on this target (4096 natively), however many are waiting: the cost of
-/// reading them, sustained, is what the limit is for. The rest are read by the polls that follow. How many of
-/// the datagrams sent are waiting depends on the system: Linux caps the receive buffer and drops the rest as they
-/// arrive, so the limit can only be seen where the buffer holds more than 1024.
+/// With no session live one poll reads, and discards, at most 64 datagrams, however many are waiting (contract
+/// section 2, revision 8); the next polls read the rest. How many of the datagrams sent are waiting depends on the
+/// system: Linux caps the receive buffer and drops the rest as they arrive, so the limit can only be seen where the
+/// buffer holds more than 64, which every system's does.
 #[cfg(target_os = "wasi")]
 #[test]
-fn a_poll_reads_at_most_1024_foreign_datagrams_and_the_next_polls_read_the_rest() {
+fn a_poll_without_a_session_reads_at_most_64_datagrams_and_the_next_polls_read_the_rest() {
     let _serial = serial();
     let mut host = Link::host(cfg("Host", 0)).unwrap();
     let to = host.udp_addr().unwrap();
@@ -1238,8 +1238,8 @@ fn a_poll_reads_at_most_1024_foreign_datagrams_and_the_next_polls_read_the_rest(
     assert!(queued >= 2500, "only {queued} datagrams could be sent");
     host.poll();
     let first = host.stats().foreign;
-    assert!(first <= 1024, "the first poll read {first} datagrams");
-    for _ in 0..10 {
+    assert!(first <= 64, "the first poll read {first} datagrams");
+    for _ in 0..60 {
         host.poll();
     }
     let all = host.stats().foreign;
@@ -1247,10 +1247,10 @@ fn a_poll_reads_at_most_1024_foreign_datagrams_and_the_next_polls_read_the_rest(
         all >= first && all <= queued as u64,
         "read {all} of {queued}"
     );
-    if all > 1024 {
+    if all > 64 {
         assert_eq!(
-            first, 1024,
-            "more than 1024 were waiting, and the first poll read {first}"
+            first, 64,
+            "more than 64 were waiting, and the first poll read {first}"
         );
     }
 }

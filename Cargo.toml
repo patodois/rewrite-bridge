@@ -19,7 +19,9 @@ members = ["rewrite-bridge-bevy"]
 
 [dependencies]
 memmap2 = { version = "0.9", optional = true }
-serde_json = { version = "1", optional = true }
+# float_roundtrip: correctly rounded number literals, so a literal just below the largest double's halfway point
+# parses and one at it is refused (contract section 8, "Syntax of a line" 9). A feature of the crate, no new one.
+serde_json = { version = "1", optional = true, features = ["float_roundtrip"] }
 
 [target.'cfg(unix)'.dependencies]
 # O_NONBLOCK and setsockopt (SO_RCVBUF) for the link; memmap2 already brings libc in on Unix.
