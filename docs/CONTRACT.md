@@ -90,7 +90,8 @@ Messages a side does not use may simply be ignored by the receiver.
     `127.0.0.1:<peer udp_port>`. A side never disconnects a connected UDP socket: on some systems
     (macOS among them) disconnecting rebinds it to every address or releases a port the system assigned
     automatically. For a new session it connects the socket again to the new peer, or, with port `0`
-    configured, it may open a new UDP socket for the session. Datagrams that were queued before the
+    configured, it may open a new UDP socket for the session. Where the platform cannot connect a socket
+    a second time, a side with a fixed port closes the socket and binds a new one on the same port. Datagrams that were queued before the
     socket was connected can still come from anywhere, which is why the address rule still applies.
   - The UDP port a side announces in its `hello` is its port **for that session**. With a fixed port
     configured it is the same in every session; with port `0` it may differ from one session to the
