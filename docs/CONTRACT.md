@@ -87,10 +87,11 @@ Messages a side does not use may simply be ignored by the receiver.
   datagram a side reads. In addition:
   - While a session is live, a side SHOULD have the operating system drop datagrams from any other
     address before they are queued for it, by connecting its UDP socket to
-    `127.0.0.1:<peer udp_port>`. Where undoing that connection at the end of the session would release
-    a port the system assigned automatically (port `0` configured), the side opens a new UDP socket
-    for each session instead of disconnecting the old one. Datagrams that were queued before the socket
-    was connected can still come from anywhere, which is why the address rule still applies.
+    `127.0.0.1:<peer udp_port>`. A side never disconnects a connected UDP socket: on some systems
+    (macOS among them) disconnecting rebinds it to every address or releases a port the system assigned
+    automatically. For a new session it connects the socket again to the new peer, or, with port `0`
+    configured, it may open a new UDP socket for the session. Datagrams that were queued before the
+    socket was connected can still come from anywhere, which is why the address rule still applies.
   - The UDP port a side announces in its `hello` is its port **for that session**. With a fixed port
     configured it is the same in every session; with port `0` it may differ from one session to the
     next. Nothing ties a session's UDP port to an earlier session's.
@@ -1475,8 +1476,9 @@ keeps the old meaning.
     on wasmtime says how its sockets set aside fit these bounds.
   - **Datagrams from other local senders (sections 2, 6, 6.2).** While a session is live a side SHOULD
     connect its UDP socket to the peer, so the system drops other senders' datagrams before they cost
-    a read; where disconnecting would release an automatically assigned port it opens a new socket per
-    session. The announced UDP port is the port for that session. An unreachable-port error on a send
+    a read. It never disconnects that socket (on some systems that rebinds it to every address); it
+    connects it again for the next session, or opens a new socket with port `0`. The announced UDP port
+    is the port for that session. An unreachable-port error on a send
     or receive is a lost datagram. With no session live a side reads at most 64 datagrams per poll.
   - **Pose order (sections 5, 7, 8 `spawn`, 9.4).** A sender never sends an entity a `time_us` lower
     than the last one it sent it: the implementation silently sends the last value plus one
