@@ -1,6 +1,6 @@
 # Revisions of the other implementations that .github/workflows/link-interop.yml checks out.
 # Each must contain tests/vectors/link identical to this repository's and the interop peer.
 # Move a pin in the pull request that needs the newer revision.
-link-java  4619ae02d55fae641e8e03921219749cb25259f4
-link-c     b29d0998c89b846e76cf49263fb18defcfb0a20b
-link-cs    0edfcdd7b5ebe92baf3547374345d466dbbfde5d
+link-java  16ab49e871f11ea33a7e2e767045da588e9d6a2c
+link-c     f81b05feb5072ef43b098847b46163e219944344
+link-cs    8843da8738845b0f756166370c8572683543087a
