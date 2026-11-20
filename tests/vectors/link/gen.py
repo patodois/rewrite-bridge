@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Generates the link protocol test vectors (everything in this directory except this file and README.md).
 
-Every byte comes from docs/CONTRACT.md (protocol v1, revision 6) through the independent encoder below, which
+Every byte comes from docs/CONTRACT.md (protocol v1, revision 8) through the independent encoder below, which
 uses only the standard library. No implementation of the link (Rust, Java, C, C#) is involved, so a vector
 cannot have inherited a bug from one of them. The implementations are the consumers.
 
@@ -18,7 +18,7 @@ import struct
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-CONTRACT = "v1 revision 7"
+CONTRACT = "v1 revision 8"
 INF = float("inf")
 # The token of the revision 6 vectors (section 6.2): 64 lowercase hex digits, the form a host generates.
 TOKEN = "0123456789abcdef" * 4
@@ -173,6 +173,17 @@ def datagram_cases():
     valid("dg.pose.two_teleport", "9.4", {"kind": "pose", "poses": [pose_at(1, 1), pose_at(2)]})
     full = valid("dg.pose.max_102_is_8192_bytes", "9.4", {"kind": "pose", "poses": [pose_at(i) for i in range(102)]})
     assert len(full) == 8192
+    # revision 8 (sections 5, 9.4): the record of dg.pose.one five seconds earlier, the same with TELEPORT, and the
+    # time a sender writes instead of the earlier one (the last time sent plus one microsecond)
+    one = pose_at(1)
+    earlier = dict(one, time_us=str(int(one["time_us"]) - 5_000_000))
+    valid("dg.pose.one_earlier", "5, 9.4 (revision 8)", {"kind": "pose", "poses": [earlier]},
+          note="dg.pose.one five seconds earlier")
+    valid("dg.pose.one_earlier_teleport", "5, 9.4 (revision 8)", {"kind": "pose", "poses": [dict(earlier, flags=1)]},
+          note="dg.pose.one_earlier with the TELEPORT flag")
+    valid("dg.pose.one_last_plus_one", "5, 9.4 (revision 8)",
+          {"kind": "pose", "poses": [dict(earlier, time_us=str(int(one["time_us"]) + 1))]},
+          note="what a sender sends for dg.pose.one_earlier after dg.pose.one: the last time plus one microsecond")
     b = {"kind": "pose", "poses": [pose_at(5)]}
     raw = header(3) + u32(1) + u32(0xDEADBEEF) + encode_pose(b["poses"][0])
     valid("dg.pose.reserved_ignored", "3, 9.4", b, raw=raw, encode=False, note="reserved is ignored on read")
@@ -710,6 +721,37 @@ def control_cases():
            "the limit is checked before the line ends")
     reject("ctl.bad.nesting_10000_objects", "8", deep(10000, "{", "}", "1"), "at most 127 levels (the line is 50 KB, under the line limit)")
 
+    # =========================== revision 8: numbers too large for a double (section 8, "Syntax of a line" 9) ======
+    # Python's float() and int-to-float conversion round correctly (ties to even), so these asserts check the
+    # vectors against the rule without any implementation of the link.
+    halfway = 2 ** 1024 - 2 ** 970
+    big = sys.float_info.max
+    number_line = '{"type":"despawn","entity":1,"x":%s}'
+    for tag, lit in (("largest_double", "1.7976931348623157e308"),
+                     ("rounds_to_largest_double_17_digits", "1.7976931348623158e308"),
+                     ("rounds_to_largest_double_19_digits", "1.797693134862315807e308"),
+                     ("one_below_halfway_integer", str(halfway - 1))):
+        assert float(lit) == big if "." in lit else float(int(lit)) == big, lit
+        accept("ctl.json.number_" + tag, "8 (revision 8)", number_line % lit, despawn1,
+               note="a number in an unknown field that rounds to the largest finite double is accepted")
+    assert float("1e-400") == 0.0
+    accept("ctl.json.number_underflow_is_zero", "8 (revision 8)", number_line % "1e-400", despawn1,
+           note="a literal that rounds to zero is finite")
+    for tag, lit, why in (("exactly_halfway_integer", str(halfway), "2^1024 - 2^970 rounds to 2^1024 (ties to even)"),
+                          ("above_halfway", "1.797693134862315808e308", "rounds to 2^1024"),
+                          ("1e400_in_unknown_field", "1e400", "not finite as a double"),
+                          ("minus_1e400_in_unknown_field", "-1e400", "not finite as a double"),
+                          ("310_digit_integer", "1" + "0" * 309, "10^309 is not finite as a double")):
+        try:
+            v = float(int(lit)) if lit.lstrip("-").isdigit() else float(lit)
+            assert v in (INF, -INF), lit
+        except OverflowError:
+            pass
+        reject("ctl.bad.number_" + tag, "8 (revision 8)", number_line % lit,
+               why + ": a number anywhere in a line whose correctly rounded double is not finite is a protocol error")
+    reject("ctl.bad.number_1e400_nested", "8 (revision 8)", '{"type":"despawn","entity":1,"x":{"a":[0,{"b":1e400}]}}',
+           "not finite as a double, at any depth")
+
     # =========================== revision 6: the token of a guest's hello (sections 6.2, 8) ===========================
     JU = lambda d: json.dumps(d, separators=(",", ":"), ensure_ascii=False)
     accept("ctl.hello.guest_with_token", "6.2, 8", JU(dict(hg, token=TOKEN)), dict(hg, token=TOKEN), True,
@@ -1125,6 +1167,25 @@ def pixel_cases(outdir):
             c["file"] = fa
             c["note"] = "the runner opens a relative path that would name a valid copy of this file"
         cases.append(c)
+    # --- revision 8, Windows paths (9.6 "Opening and creating" 5): only drive-letter paths are opened. The refused
+    # ones name nothing the runner made; a receiver refuses them before any file-system call, so the refusal is
+    # immediate (max_ms). 192.0.2.1 is TEST-NET-1 (RFC 5737): nothing answers there, so a receiver that did look a
+    # UNC path up would wait for the network instead of failing at once, and no name is resolved on the way.
+    for tag, path, why in (
+            ("unc", r"\\192.0.2.1\rbl-vectors\pixel.frames", "a UNC path would make Windows go to the network"),
+            ("verbatim_unc", r"\\?\UNC\192.0.2.1\rbl-vectors\pixel.frames", r"a UNC path in its \\?\ form"),
+            ("device_pipe", r"\\.\pipe\rbl-vectors-pixel", "a device path (a named pipe)"),
+            ("globalroot", r"\\?\GLOBALROOT\Device\Null", r"a device path in its \\?\GLOBALROOT form"),
+            ("reserved_name", r"C:\rbl-vectors\NUL.frames", "a last component that names a device (NUL), extension or not")):
+        cases.append({"id": "pf.bad.path_" + tag, "section": "9.6 (revision 8)", "basis": "MUST",
+                      "path_kind": "literal", "path": path, "only_on": ["windows"], "max_ms": 1000,
+                      "open": "refused", "why": why + "; refused before any file-system call"})
+    for kind, tag, note in (("verbatim_drive", "verbatim_drive", r"a drive-letter path in its \\?\X:\ form"),
+                            ("forward_slashes", "forward_slashes", "a drive-letter path written with / separators")):
+        cases.append({"id": "pf.read.path_%s_ok" % tag, "section": "9.6 (revision 8)", "basis": "MUST",
+                      "path_kind": kind, "file": fa, "only_on": ["windows"], "open": "ok", "info": info_of(A),
+                      "note": note + " is a path the receiver opens", "reads": [read(A, 1)]})
+
     # --- the file shrinks under the reader (9.6 "Opening and creating" 4)
     cases.append({"id": "pf.read.file_truncated_after_open", "section": "9.6", "basis": "MUST", "file": fa,
                   "open": "ok", "info": info_of(A), "skip_on": ["windows"],
@@ -1260,6 +1321,11 @@ def pixel_cases(outdir):
             refused(4, 2, bytes(32), depth=[1.0] * 7, why="depth one value short"),
             refused(4, 2, bytes(32), depth=[1.0] * 9, why="depth one value over")] + wd[1:]},
         "file": fa})
+    # revision 8 (9.6 "Who can read the file"): created owner-only, 0600, on Unix
+    cases.append({"id": "pw.file_is_owner_only", "section": "9.6 (revision 8)", "basis": "MUST", "writer": {
+        "width": 4, "height": 2, "slots": 3, "with_depth": False, "writes": writes_of(B, 3)}, "file": fb,
+        "file_mode": "0600", "skip_on": ["windows"],
+        "why": "the pixel file holds what the game shows: readable and writable by its owner only, from the start"})
     for name, data in files.items():
         with open(os.path.join(outdir, "pixelfiles", name), "wb") as f:
             f.write(data)
@@ -1308,7 +1374,7 @@ def sessions():
             s["conn"] = conn
         return s
 
-    def expect_line(match, capture=None, conn=None, exact=False):
+    def expect_line(match, capture=None, conn=None, exact=False, excludes=None, max_ms=None):
         s = {"op": "expect_line", "match": match}
         if exact:
             s["exact"] = True
@@ -1316,6 +1382,10 @@ def sessions():
             s["capture"] = capture
         if conn:
             s["conn"] = conn
+        if excludes:
+            s["excludes"] = excludes
+        if max_ms is not None:
+            s["max_ms"] = max_ms
         return s
 
     def closed(conn=None, allow_lines=False):
@@ -1326,12 +1396,16 @@ def sessions():
             s["conn"] = conn
         return s
 
-    def ev(event, match=None, count=None):
+    def ev(event, match=None, count=None, excludes=None, max_ms=None):
         s = {"op": "expect_event", "event": event}
         if match is not None:
             s["match"] = match
         if count is not None:
             s["count"] = count
+        if excludes:
+            s["excludes"] = excludes
+        if max_ms is not None:
+            s["max_ms"] = max_ms
         return s
 
     def noev(event, ms=300):
@@ -2030,6 +2104,214 @@ def sessions():
     case("sess.guest.token.host_hello_with_token_not_a_string_refused", "6.2, 8", "guest", [
         {"op": "accept"}, expect_line(guest_hello), send(hello(role="host", session=SESSION, token=7))]
          + bye_closed + [ev("handshake_failed")])
+
+    # =========================== revision 8 ===========================
+    R8 = " (revision 8)"
+    settle = {"op": "sleep", "ms": 100}
+
+    def connect(conn):
+        return {"op": "connect", "conn": conn}
+
+    def busy_on(conn):
+        return [expect_line({"type": "bye", "reason": "busy"}, conn=conn), closed(conn)]
+
+    def displaced_on(conn):
+        # a bye with a reason of the host's own: not `busy`, since no session is live
+        return [expect_line({"type": "bye", "reason": "$string"}, conn=conn, excludes=["busy"]), closed(conn)]
+
+    def reply_on(conn, token=None):
+        return [send(hello(token=token) if token else hello(), conn=conn),
+                expect_line(host_reply, conn=conn, capture={"session": "session", "ut_udp_port": "udp_port"}),
+                ev("connected", {"role": "guest"})]
+
+    # ---- candidates (2): a connection proves nothing until its first line has been read
+    case("sess.host.handshake.silent_candidate_does_not_hold_the_handshake", "2" + R8, "host", [
+        connect("a"), settle, connect("b")] + reply_on("b") + busy_on("a") + [
+        send(spawn_line(5), conn="b"), ev("spawn", {"entity": 5})],
+         note="a connection that sends nothing is a candidate; the guest's hello on a later connection opens the "
+              "session, and the silent one is then told busy")
+    case("sess.host.token.silent_candidate_does_not_hold_a_token_host", "2, 6.2" + R8, "host", [
+        connect("a"), settle, connect("b"), send(hello(token=TOKEN), conn="b"),
+        expect_line(host_reply, conn="b", exact=True), ev("connected")] + busy_on("a"), config=TK,
+         note="the token is checked when the hello is read; a silent connection cannot keep the guest with the "
+              "token out")
+    case("sess.host.handshake.refused_candidate_leaves_the_others", "2" + R8, "host", [
+        connect("a"), settle, connect("b"), send(hello(role="host"), conn="b"),
+        expect_line({"type": "bye", "reason": "$string"}, conn="b"), closed("b"), ev("handshake_failed")]
+         + reply_on("a"), note="a refused first line closes that candidate only; the silent one is still held")
+    five = [connect("a"), settle, connect("b"), settle, connect("c"), settle, connect("d"), settle, connect("e"),
+            settle]
+    case("sess.host.handshake.fifth_connection_displaces_the_oldest", "2" + R8, "host", five + displaced_on("a")
+         + reply_on("e") + busy_on("b") + busy_on("c") + busy_on("d"),
+         note="a host holds 4 candidates; a fifth connection makes room by closing the oldest with a bye of its own "
+              "reason, and can itself become the session")
+    case("sess.host.handshake.displaced_candidate_is_the_oldest", "2" + R8, "host", five + [
+        {"op": "expect_no_line", "ms": 200, "conn": "b"}] + displaced_on("a") + reply_on("b") + busy_on("c")
+         + busy_on("d") + busy_on("e"),
+         note="the oldest candidate is the one displaced: the second oldest is still held and becomes the session")
+    case("sess.host.handshake.partial_line_does_not_protect_a_candidate", "2" + R8, "host", [
+        connect("a"), {"op": "send_hex", "hex": b'{"type":"hello","role":"gu'.hex(), "conn": "a"}, settle,
+        connect("b"), settle, connect("c"), settle, connect("d"), settle, connect("e"), settle]
+         + displaced_on("a") + reply_on("b"),
+         note="part of a line keeps no place: one byte on each of four connections would hold all four")
+    case("sess.host.handshake.silent_candidate_keeps_the_timeout", "2, 6" + R8, "host", [
+        connect("a"), {"op": "expect_no_line", "ms": 1000, "conn": "a"}] + reply_on("a"),
+         note="a candidate nothing displaces has the host's whole timeout_ms (2000 ms here) for its first line: "
+              "silent for 1000 ms, then a hello, is a session (1000 ms of margin; an implementation that closes a "
+              "silent connection after 500 ms fails by 500 ms)")
+
+    # ---- bounds per poll (2): what connections that have shown no token can cost a host
+    FLOOD = 40
+    case("sess.host.flood.session_survives_a_connection_flood", "2, 6.1" + R8, "host", HS + [
+        {"op": "connect_many", "count": FLOOD, "prefix": "f"}, {"op": "sleep", "ms": 300}]
+         + busy_on("f%d" % (FLOOD - 1)) + [closed("f0", allow_lines=True),
+                                          send(spawn_line(5)), ev("spawn", {"entity": 5}),
+                                          {"op": "expect_no_line", "ms": 200}],
+         note="40 connections that never read, in the backlog at once: each is answered busy and closed (the "
+              "oldest closing ones may be closed at once, without their drain), and the session goes on")
+    case("sess.host.flood.guest_gets_in_after_a_flood", "2" + R8, "host", [
+        {"op": "connect_many", "count": FLOOD, "prefix": "f"}, connect("g")] + reply_on("g")
+         + busy_on("f%d" % (FLOOD - 1)) + [closed("f0", allow_lines=True)],
+         note="40 silent connections ahead of the guest in the backlog: they displace one another, the guest's "
+              "hello is read as soon as it is accepted, and the candidates left are told busy")
+
+    # ---- UDP (2): the announced port is the port for that session
+    case("sess.host.udp.second_session_uses_its_announced_port", "2, 6" + R8, "host", [
+        connect("a"), send(hello()), expect_line(host_reply, capture={"session": "session", "ut_udp_port": "udp_port"}),
+        ev("connected"), {"op": "expect_datagram", "kind": 1, "timeout_ms": 2500},
+        send('{"type":"bye","reason":"first"}\n'), ev("lost"), closed(), connect("b")] + reply_on("b") + [
+        {"op": "expect_datagram", "kind": 1, "timeout_ms": 2500},
+        sendd(dg(cam, 2, seq=1)), ev("camera", {"seq": 1})], config={"heartbeat_ms": 1000},
+         note="the second hello's udp_port may differ from the first's (a new socket per session where the port "
+              "was automatic); heartbeats come from it and datagrams sent to it arrive. The first session's one "
+              "heartbeat is read before the bye, and the next is 1000 ms away, so none is left over")
+    case("sess.guest.udp.second_session_uses_its_announced_port", "2, 6" + R8, "guest", [
+        {"op": "accept"}, expect_line(guest_hello, capture={"ut_udp_port": "udp_port"}),
+        {"op": "set", "vars": {"session": SESSION}},
+        send(hello(role="host", game="vector host", session=SESSION)), ev("connected", {"session": SESSION}),
+        {"op": "expect_datagram", "kind": 1, "timeout_ms": 2500},
+        send('{"type":"bye","reason":"first"}\n'), ev("lost"), closed(),
+        {"op": "accept", "conn": "b"}, expect_line(guest_hello, conn="b", capture={"ut_udp_port": "udp_port"}),
+        {"op": "set", "vars": {"session": SESSION + 1}},
+        send(hello(role="host", game="vector host", session=SESSION + 1), conn="b"),
+        ev("connected", {"session": SESSION + 1}),
+        {"op": "expect_datagram", "kind": 1, "timeout_ms": 2500},
+        sendd(dg(cam, 2, seq=1)), ev("camera", {"seq": 1})], config={"heartbeat_ms": 1000},
+         note="a guest reconnects after the host's bye and announces the UDP port of its new session")
+
+    # ---- pose order (5, 7, 8, 9.4)
+    def pose_tf(entity, t, flags=0):
+        return encode_body({"kind": "pose", "poses": [pose_record(entity, flags, t, [0.0] * 3, [0.0, 0.0, 0.0, 1.0],
+                                                                  [1.0] * 3, [0.0] * 3, [0.0] * 3)]}).hex()
+
+    def order(seq_poses, session="{session_le}"):
+        steps = []
+        for i, (entity, t, flags, used) in enumerate(seq_poses):
+            steps.append(sendd(dg(pose_tf(entity, t, flags), 3, seq=10 + i, session=session)))
+            steps.append(ev("poses", {"count": 1, "entities": [entity]}) if used else noev("poses", 300))
+        return steps
+
+    case("sess.host.udp.pose_teleport_older_time_is_used", "7, 9.4" + R8, "host", HS + [
+        send(spawn_line(5)), ev("spawn")] + order([(5, 1000, 0, True), (5, 999, 1, True), (5, 999, 0, True),
+                                                   (5, 998, 0, False), (5, 1000, 0, True)]),
+         note="a TELEPORT pose is used whatever its time and the entity's later poses are ordered after it; a plain "
+              "pose older than the last one used is still dropped")
+    case("sess.host.udp.pose_after_respawn_any_time_is_used", "7, 8" + R8, "host", HS + [
+        send(spawn_line(5)), ev("spawn")] + order([(5, 1000, 0, True)]) + [
+        send(spawn_line(5)), ev("spawn", {"entity": 5})] + order([(5, 10, 0, True), (5, 9, 0, False),
+                                                                  (5, 10, 0, True)]),
+         note="a spawn of a live entity forgets the time of its last pose")
+    case("sess.host.udp.pose_far_future_then_teleport_recovers", "7, 9.4" + R8, "host", HS + [
+        send(spawn_line(5)), ev("spawn")] + order([(5, 2 ** 64 - 1, 0, True), (5, 1000, 0, False),
+                                                   (5, 1000, 1, True), (5, 1001, 0, True)]),
+         note="a pose at the largest time held its entity for good before revision 8; a teleport recovers")
+    case("sess.guest.udp.pose_teleport_older_time_is_used", "7, 9.4" + R8, "guest", GS + [
+        send(spawn_line(5)), ev("spawn")] + order([(5, 1000, 0, True), (5, 999, 1, True), (5, 998, 0, False),
+                                                   (5, 999, 0, True)]))
+    send_like = lambda like: [{"op": "ut", "do": "send_poses", "like": like},
+                              {"op": "expect_datagram", "like": like, "timeout_ms": 2000}]
+    ut_spawn = [{"op": "ut", "do": "spawn", "entity": 1001, "provider": "P", "asset": "a", "name": None},
+                expect_line({"type": "spawn", "entity": 1001, "provider": "P", "asset": "a"})]
+    case("sess.host.sends.pose_time_never_goes_back", "5, 9.4" + R8, "host", HS + ut_spawn + send_like("dg.pose.one")
+         + [{"op": "ut", "do": "send_poses", "like": "dg.pose.one_earlier"},
+            {"op": "expect_datagram", "like": "dg.pose.one_last_plus_one", "timeout_ms": 2000}],
+         note="asked to send a pose older than the last one it sent for the entity, a sender sends it with the last "
+              "time plus one microsecond")
+    case("sess.host.sends.pose_teleport_may_go_back", "5, 9.4" + R8, "host", HS + ut_spawn + send_like("dg.pose.one")
+         + send_like("dg.pose.one_earlier_teleport") + send_like("dg.pose.one_earlier"),
+         note="a TELEPORT pose is sent with its own time and starts the order again: the plain pose at the same "
+              "earlier time that follows is not raised")
+    case("sess.host.sends.pose_after_respawn_may_go_back", "5, 8" + R8, "host", HS + ut_spawn + send_like("dg.pose.one")
+         + ut_spawn + send_like("dg.pose.one_earlier"),
+         note="after a spawn of the live entity its next pose is sent with its own time")
+
+    # ---- a side that was not running (6, 7): `pause` stops polling the UT
+    case("sess.host.watchdog.own_pause_is_not_peer_silence", "7" + R8, "host", [
+        connect("a"), send(hello(heartbeat_ms=10)), expect_line(host_reply, capture={"session": "session"}),
+        ev("connected"), {"op": "pause", "ms": 2500}, noev("lost", 300), ev("lost")],
+         config={"timeout_ms": 1000, "heartbeat_ms": 100}, slow=True,
+         note="2500 ms without a poll, more than the 1000 ms timeout: the silence counts from the next poll, so the "
+              "peer is not lost for 300 ms (700 ms of margin), and is lost once it stays silent a whole timeout")
+    case("sess.host.watchdog.short_pause_still_counts", "7" + R8, "host", [
+        connect("a"), send(hello(heartbeat_ms=10)), expect_line(host_reply, capture={"session": "session"}),
+        ev("connected"), {"op": "sleep", "ms": 1500}, {"op": "pause", "ms": 1000}, ev("lost", max_ms=1000)],
+         config={"timeout_ms": 2000, "heartbeat_ms": 100}, slow=True,
+         note="a pause shorter than the timeout (1000 ms of 2000) counts as it always did: 2500 ms of silence at the "
+              "next poll, so the peer is lost at once (within 1000 ms; a side that restarted the count after any "
+              "pause would wait 2000 ms more)")
+    case("sess.guest.watchdog.own_pause_is_not_peer_silence", "7" + R8, "guest", GS + [
+        {"op": "pause", "ms": 2500}, noev("lost", 300), ev("lost")],
+         config={"timeout_ms": 1000, "heartbeat_ms": 100}, slow=True,
+         note="as for a host: the host's heartbeat_ms is 250, so the timeout is 1000 ms")
+    case("sess.host.handshake.own_pause_keeps_the_candidate", "2, 6, 7" + R8, "host", [
+        connect("a"), settle, {"op": "pause", "ms": 2000}, {"op": "sleep", "ms": 300}] + reply_on("a"),
+         config={"timeout_ms": 1000}, slow=True,
+         note="the wait for a candidate's first line starts again after a pause longer than the timeout: the hello "
+              "300 ms after the pause is in time (700 ms of margin), though the connection is 2400 ms old")
+    case("sess.guest.handshake.own_pause_keeps_the_wait_for_hello", "6, 7" + R8, "guest", [
+        {"op": "accept"}, expect_line(guest_hello), {"op": "pause", "ms": 2000}, {"op": "sleep", "ms": 300},
+        send(hello(role="host", session=SESSION)), ev("connected")],
+         config={"timeout_ms": 1000}, slow=True,
+         note="likewise for a guest's wait for the host's hello")
+
+    # ---- texts (6.2, 8 `bye`): what a side sends and reports for a refused line quotes nothing from it
+    def refused_quietly(first_steps, excludes, event="handshake_failed"):
+        return first_steps + [expect_line({"type": "bye", "reason": "$string"}, excludes=excludes), closed(),
+                              ev(event, excludes=excludes)]
+
+    marks = ["@", "Zq7x", "SECRET"]
+    case("sess.host.token.unquoted_token_is_not_echoed", "6.2, 8" + R8, "host", refused_quietly([
+        connect("a"), send(hello()[:-2] + ',"token":@Zq7xSECRET@}\n')], marks), config=TK,
+         note="a token that is not valid JSON: neither the bye nor the event quotes any of it, not even a character")
+    case("sess.host.handshake.bad_heartbeat_value_not_echoed", "8" + R8, "host", refused_quietly([
+        connect("a"), send(hello(heartbeat_ms=98765))], ["98765"]),
+         note="the reason may name heartbeat_ms and its range, not the value")
+    case("sess.host.handshake.version_values_not_echoed", "6, 8" + R8, "host", refused_quietly([
+        connect("a"), send(hello(protocol=4321, min_protocol=4321))], ["4321"]))
+    case("sess.host.handshake.unknown_key_not_echoed", "8" + R8, "host", refused_quietly([
+        connect("a"), send(hello()[:-2] + ',"Zq7xKEY" 1}\n')], ["Zq7x"]),
+         note="a key without its colon: the line is not JSON, and the key is not quoted")
+    case("sess.host.control.protocol_error_not_echoed", "8" + R8, "host", refused_quietly(HS + [
+        send('{"type":"spawn","entity":1,"provider":"Zq7xPROVIDER","asset":5}\n')], ["Zq7x"], "lost"))
+    case("sess.guest.handshake.host_version_not_echoed", "6, 8" + R8, "guest", refused_quietly([
+        {"op": "accept"}, expect_line(guest_hello),
+        send(hello(role="host", session=SESSION, protocol=4321, min_protocol=4321))], ["4321"]))
+    controls = ["\u001b", "\n", "\r", "\u0007", "\u007f"]
+    nasty = "a\u001b[2Jb\nforged\r\u0007c\u007f"
+    case("sess.host.control.bye_reason_control_characters_replaced", "8" + R8, "host", HS + [
+        send(jline({"type": "bye", "reason": nasty})), ev("lost", excludes=controls), closed()],
+         note="the peer's bye reason reaches the application with every byte below 0x20 and 0x7F replaced by a "
+              "space, if it reaches it at all")
+    case("sess.host.handshake.first_line_bye_control_characters_replaced", "6, 8" + R8, "host", [
+        connect("a"), send(jline({"type": "bye", "reason": nasty})), closed(), ev("handshake_failed", excludes=controls)])
+    case("sess.host.handshake.game_control_characters_replaced", "8" + R8, "host", [
+        connect("a"), send(hello(game="vec\u001b]0;x\u0007tor\npeer\u007f")), expect_line(host_reply),
+        ev("connected", {"game": "vec ]0;x tor peer "})],
+         note="the game of the peer's hello, as the application gets it")
+    case("sess.host.control.spawn_name_control_characters_replaced", "8" + R8, "host", HS + [
+        send(jline({"type": "spawn", "entity": 5, "provider": "P", "asset": "a", "name": "n\u001b[0m\r\nx"})),
+        ev("spawn", {"entity": 5, "name": "n [0m  x"})],
+         note="the name of a spawn, as the application gets it; provider and asset are identifiers, handed on as sent")
     return cases
 
 
