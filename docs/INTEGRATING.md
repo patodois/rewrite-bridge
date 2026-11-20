@@ -5,9 +5,9 @@ rewrite-bridge passthrough: two programs on one machine, each running its own ga
 covers the three things you can build, the library for your language, a minimal loop for each, how to test
 with no second game, and what is not proven.
 
-- **Contract.** [`CONTRACT.md`](CONTRACT.md) is the protocol: v1, revision 7. This guide does not restate it
+- **Contract.** [`CONTRACT.md`](CONTRACT.md) is the protocol: v1, revision 8. This guide does not restate it
   and links to the section that decides each point. If the contract and this page disagree, the contract wins.
-- **Validation scope.** This guide targets rewrite-bridge 0.4.0 and contract revision 7, with the matching
+- **Validation scope.** This guide targets rewrite-bridge 0.4.0 and contract revision 8, with the matching
   link-c, link-cs and link-java APIs. Native examples were developed on macOS 26 (arm64) with Rust 1.99.1,
   Apple clang 21, .NET SDK 8.0.426 and JDK 25 (`--release 8`). Historical observations below identify their
   environment; they do not imply every command was rerun for every release. The guide's commands were not
@@ -730,14 +730,21 @@ From both:
 - **Protocol version** is negotiated in `hello`: `protocol` is the highest the side supports, `min_protocol` the
   lowest. The session version is the smaller `protocol`, valid only if it is at least the larger `min_protocol`;
   otherwise the host sends `bye` and closes (contract section 6). The only version that exists is 1.
-- **Contract revision** is not on the wire. Revisions 2 to 7 changed validation and added optional things without
+- **Contract revision** is not on the wire. Revisions 2 to 8 changed validation and added optional things without
   changing the protocol version (contract section 12 says why each stays v1). To check what you have: the first
-  paragraph of `docs/CONTRACT.md`; the library README (these releases describe revision 7); and the
+  paragraph of `docs/CONTRACT.md`; the library README, which names the revision it implements; and the
   shared vectors, `tests/vectors/link/SHA256SUMS`, which each library checks against a digest and runs
-  in its test suite. Revision 7 clarifies frame presentation and bounded positional pixel reads without
-  changing the wire protocol or file layout.
+  in its test suite (their files say `"contract": "v1 revision 8"`). Revision 7 clarifies frame presentation and
+  bounded positional pixel reads. Revision 8 settles nine local rules: a host holds up to four connections that
+  have not sent a line yet and takes the first acceptable `hello`, bounds what connections and datagrams cost it per
+  poll, connects its UDP socket to the peer, keeps each entity's pose times from going back, opens only drive-letter
+  pixel-file paths on Windows, refuses numbers that are not finite as doubles, does not count its own pause as the
+  peer's silence, creates its pixel file owner-only, and quotes nothing from a refused line. Neither changes the wire
+  protocol or the file layout.
 - **Mixed revisions** (contract section 12; not run here). A revision 6 guest with a token works with a
   revision 5 host, which ignores the field. A revision 5 guest cannot open a session with a host that has a token.
+  Revision 7 and revision 8 peers keep a session; section 12 lists the three rare things a revision 7 peer may
+  see.
   The Rust crate has the token from 0.3.0 (0.2.3 has no `endpoint_file`). The published `bridge-guest` still uses 0.3 until its own compatible release; it can connect to a
   token-requiring v1 host with `--endpoint-file` or `--token-file`. This does not make its Rust dependency
   graph compatible with 0.4; check the graph as described under "One copy per build".
@@ -907,7 +914,7 @@ PRODUCT. NOT APPROVED BY OR ASSOCIATED WITH MOJANG OR MICROSOFT." first, as `mc-
 
 ## References
 
-- [`CONTRACT.md`](CONTRACT.md): the protocol, v1 revision 7.
+- [`CONTRACT.md`](CONTRACT.md): the protocol, v1 revision 8.
 - [`WRITING_A_PROVIDER.md`](WRITING_A_PROVIDER.md): readers for a game's files.
 - [`tests/interop/README.md`](../tests/interop/README.md) and [`tests/vectors/link`](../tests/vectors/link/README.md): the scripted session and the shared vectors.
 - Libraries: [link-c](https://github.com/patodois/link-c), [link-cs](https://github.com/patodois/link-cs), [link-java](https://github.com/patodois/link-java).

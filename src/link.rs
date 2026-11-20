@@ -1,7 +1,7 @@
 //! Passthrough link: exchange camera, poses, collision and frames with another process on
 //! 127.0.0.1, so a rewrite can act as the host or the guest of a two-game "passthrough" mod.
 //!
-//! `docs/CONTRACT.md` defines the protocol; this module is one implementation of it. It has three
+//! `docs/CONTRACT.md` defines the protocol (v1, revision 8); this module is one implementation of it. It has three
 //! layers, usable separately:
 //!
 //! - the wire codec: [`encode_datagram`] / [`decode_datagram`] for the binary UDP datagrams and

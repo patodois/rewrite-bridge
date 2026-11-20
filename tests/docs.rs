@@ -181,7 +181,7 @@ fn current_dependency_line_and_pixel_presentation_are_documented() {
 #[test]
 fn release_guide_distinguishes_published_provider_versions_from_wire_compatibility() {
     let guide = read("docs/INTEGRATING.md");
-    assert!(guide.contains("protocol: v1, revision 7"));
+    assert!(guide.contains("protocol: v1, revision 8"));
     assert!(guide.contains("published provider releases"));
     assert!(guide.contains("still require\n  rewrite-bridge 0.3"));
     assert!(guide.contains("Publishing rewrite-bridge 0.4.0 alone does not upgrade them"));
@@ -201,4 +201,54 @@ fn contract_defines_invalid_host_depth_as_empty() {
     );
     let changelog = contract.split("- v1, revision 7:").nth(1).unwrap();
     assert!(changelog.contains("non-finite or non-positive host depth means nothing was drawn"));
+}
+
+/// The contract's revision is named in many places, and the vectors carry it as a label: they move together.
+#[test]
+fn every_place_that_names_the_contract_revision_names_the_same_one() {
+    let contract = read("docs/CONTRACT.md");
+    let revision = contract
+        .split("This is revision ")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .expect("the contract's first paragraph names its revision");
+    assert!(
+        contract.contains(&format!("- v1, revision {revision}:")),
+        "section 12 has no entry for revision {revision}"
+    );
+    let label = format!("v1 revision {revision}");
+    for (path, text) in [
+        ("README.md", format!("(v1, revision {revision})")),
+        ("AGENTS.md", label.clone()),
+        (
+            "docs/INTEGRATING.md",
+            format!("protocol: v1, revision {revision}"),
+        ),
+        ("docs/INTEGRATING.md", format!("the protocol, {label}")),
+        ("src/lib.rs", format!("revision {revision})")),
+        ("src/link.rs", format!("(v1, revision {revision})")),
+        (
+            "tests/vectors/link/README.md",
+            format!("(protocol v1, revision {revision})"),
+        ),
+        (
+            "tests/vectors/link/gen.py",
+            format!("CONTRACT = \"{label}\""),
+        ),
+    ] {
+        assert!(read(path).contains(&text), "{path} does not say {text:?}");
+    }
+    for name in [
+        "control",
+        "datagrams",
+        "pixelfiles",
+        "sessions",
+        "endpoints",
+    ] {
+        let path = format!("tests/vectors/link/{name}.json");
+        assert!(
+            read(&path).contains(&format!("\"contract\": \"{label}\"")),
+            "{path} is not labelled {label}"
+        );
+    }
 }

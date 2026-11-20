@@ -408,7 +408,7 @@ Also clear the image and drop the reader on `FrameMiss::Gone` or session loss. D
 results from replaced readers. The minor-version increase is intentional because old consumers
 otherwise compile while losing their presentation-order filter. See [PIXEL-IO.md](PIXEL-IO.md).
 
-[`docs/CONTRACT.md`](docs/CONTRACT.md) is the versioned protocol (v1, revision 7), with every byte offset and C
+[`docs/CONTRACT.md`](docs/CONTRACT.md) is the versioned protocol (v1, revision 8), with every byte offset and C
 structs, so plugins in other languages can implement it without this crate. In Rust:
 
 ```rust

@@ -83,7 +83,8 @@ Its targets are `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-l
 - Colour/emissive textures are sRGB; other textures are linear; roughness is G and metalness B.
 - Tangent-space normal maps use OpenGL's green-up convention; validate provider models and conformance.
 - Keep one rewrite-bridge minor-version line across consumers to avoid duplicate incompatible types.
-- Link implementations follow the contract and share the vectors in `tests/vectors/link/`.
+- Link implementations follow the contract (`docs/CONTRACT.md`, v1 revision 8) and share the vectors in
+  `tests/vectors/link/`, whose files carry the same label (`"contract": "v1 revision 8"`, `CONTRACT` in `gen.py`).
 - `tests/vectors/link/gen.py` generates those vectors: the five `*.json` files, `pixelfiles/*.bin` and `SHA256SUMS`.
   Only `README.md` and `GAPS.md` there are written by hand, and `SHA256SUMS` covers them too. Never edit a generated
   file: change `gen.py`, run `python3 tests/vectors/link/gen.py`, then run it with `--check`. CI runs that check on

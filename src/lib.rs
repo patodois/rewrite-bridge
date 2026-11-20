@@ -85,7 +85,8 @@
 //! can run it from a `check-conformance` subcommand in a few lines.
 //!
 //! With the `link` feature, the `link` module adds a passthrough channel: two processes on
-//! 127.0.0.1 exchange camera, poses, collision and frames as described in `docs/CONTRACT.md`.
+//! 127.0.0.1 exchange camera, poses, collision and frames as described in `docs/CONTRACT.md` (protocol v1,
+//! revision 8).
 
 use std::error::Error;
 use std::fmt;
