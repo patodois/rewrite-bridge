@@ -1,4 +1,4 @@
-# rewrite-bridge
+<h1 align="center"><img src="docs/title.png" alt="rewrite-bridge" width="443"></h1>
 
 rewrite-bridge gives game-rewrite and passthrough-mod developers shared model, animation and scene types, a provider interface and a protocol for linking running games.
 
