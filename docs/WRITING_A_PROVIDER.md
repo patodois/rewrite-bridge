@@ -426,7 +426,7 @@ a skinned mesh has joints and weights, joint indices inside the skin, and weight
 
 ## 6. Space and units
 
-The contract, in one place (the same words as the [README](../README.md#rewrite-bridge)):
+The contract, in one place (the same words as the [README](../README.md)):
 
 - metres;
 - +Y up, right-handed, the model's front faces +Z;
